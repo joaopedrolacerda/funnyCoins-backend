@@ -219,14 +219,33 @@ fn date_from(now: OffsetDateTime) -> String {
     format!("{:04}-{:02}-{:02}", day.year(), u8::from(day.month()), day.day())
 }
 
-/// Nome do banco a partir das contas: os nomes diferentes, na ordem em que vieram.
+/// Nome do banco a partir das contas. Usa a conta corrente, porque o cartão costuma vir com o nome do produto
+/// ("gold", "Itau Uniclass Mult Visa Signature"). Corta o sufixo depois de " - " e põe maiúscula no que vier todo
+/// em minúsculas ("itau" vira "Itau"). Sem conta corrente, usa as outras.
 pub fn institution_name(accounts: &[Account]) -> Option<String> {
-    let mut names: Vec<&str> = Vec::new();
-    for name in accounts.iter().filter_map(|account| account.name.as_deref()).map(str::trim) {
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
+    let clean = |name: &str| -> Option<String> {
+        let name = name.split(" - ").next().unwrap_or_default().trim();
+        if name.is_empty() {
+            return None;
         }
-    }
+        if name.chars().any(char::is_uppercase) {
+            return Some(name.to_string());
+        }
+        let mut chars = name.chars();
+        chars.next().map(|first| first.to_uppercase().chain(chars).collect())
+    };
+    let pick = |bank_only: bool| -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for account in accounts.iter().filter(|account| !bank_only || account.kind == "BANK") {
+            if let Some(name) = account.name.as_deref().and_then(clean)
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        names
+    };
+    let names = Some(pick(true)).filter(|names| !names.is_empty()).unwrap_or_else(|| pick(false));
     (!names.is_empty()).then(|| names.join(", "))
 }
 
@@ -741,12 +760,35 @@ mod tests {
 
     #[test]
     fn nome_do_banco_vem_das_contas() {
-        let account =
-            |name: Option<&str>| Account { id: "a".into(), kind: "BANK".into(), name: name.map(String::from) };
-        let accounts = [account(Some("Mercado Pago")), account(Some(" Mercado Pago ")), account(None)];
-        assert_eq!(institution_name(&accounts), Some("Mercado Pago".into()));
-        assert_eq!(institution_name(&[account(Some("Nubank")), account(Some("Inter"))]), Some("Nubank, Inter".into()));
-        assert_eq!(institution_name(&[account(Some(""))]), None);
+        // Nomes reais vindos do MeuPluggy.
+        let account = |kind: &str, name: Option<&str>| Account {
+            id: "a".into(),
+            kind: kind.into(),
+            name: name.map(String::from),
+        };
+        let name = |accounts: &[Account]| institution_name(accounts);
+        assert_eq!(
+            name(&[account("BANK", Some("Mercado Pago")), account("CREDIT", Some("Mercado Pago"))]),
+            Some("Mercado Pago".into())
+        );
+        assert_eq!(
+            name(&[account("BANK", Some("CAIXA")), account("CREDIT", Some("CAIXA ELO GRAFITE INTERNACIONA"))]),
+            Some("CAIXA".into())
+        );
+        assert_eq!(
+            name(&[
+                account("BANK", Some("Nu Pagamentos S.A. - Instituição de Pagamento")),
+                account("CREDIT", Some("gold"))
+            ]),
+            Some("Nu Pagamentos S.A.".into())
+        );
+        assert_eq!(
+            name(&[account("BANK", Some("itau")), account("CREDIT", Some("Itau Uniclass Mult Visa Signature"))]),
+            Some("Itau".into())
+        );
+        // Só cartão: usa o nome dele.
+        assert_eq!(name(&[account("CREDIT", Some("gold"))]), Some("Gold".into()));
+        assert_eq!(name(&[account("BANK", Some(" ")), account("BANK", None)]), None);
     }
 
     #[test]
