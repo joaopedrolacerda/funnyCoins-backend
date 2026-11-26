@@ -111,7 +111,8 @@ Atrás de um proxy, defina `CLIENT_IP_HEADER` (no Railway, `x-real-ip`). Sem iss
   - Dinheiro guardado entra pelo saldo, não pela soma dos movimentos (o histórico de 12 meses não fecha com o saldo):
     - cofrinho com "emergência" no nome (`bankData.reservedBalances` da conta corrente) vira um `reserveMovement`
       com o saldo de hoje; "Dinheiro reservado/retirado" deixa de ser gasto/ganho;
-    - `GET /investments` vira `investment` (CDB → `cdb`, LCI/LCA → `lciLca` etc.) com o saldo de hoje.
+    - `GET /investments` vira `investment` (CDB → `cdb`, LCI/LCA → `lciLca` etc.). No funnycoins investimento é aporte:
+      valor aplicado (`amountOriginal`) na data da aplicação (`purchaseDate`). O `date` da Pluggy é o dia do saldo.
     - Atualizam a cada importação, mantendo a data da primeira. Resgatado ou sumido da Pluggy é apagado.
     - As caixinhas do Nubank não vêm pelo MeuPluggy (lista vazia).
   - Título sem o "|" que alguns bancos usam ("Compra no débito|PADARIA" vira "PADARIA").

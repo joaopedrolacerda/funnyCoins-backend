@@ -128,9 +128,17 @@ pub struct Investment {
     pub subtype: Option<String>,
     #[serde(default)]
     pub balance: Option<f64>,
-    /// Data da aplicação, quando o banco informa.
+    /// Data do saldo (é o dia de hoje, não a da aplicação).
     #[serde(default)]
     pub date: Option<String>,
+    /// Data da aplicação.
+    #[serde(default)]
+    pub purchase_date: Option<String>,
+    #[serde(default)]
+    pub issue_date: Option<String>,
+    /// Valor aplicado.
+    #[serde(default)]
+    pub amount_original: Option<f64>,
     #[serde(default)]
     pub due_date: Option<String>,
     /// `ACTIVE`, `PENDING` ou `TOTAL_WITHDRAWAL`.

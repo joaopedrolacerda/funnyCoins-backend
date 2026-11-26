@@ -503,6 +503,8 @@ pub struct Imported {
     pub data: Value,
     /// Saldo (reserva, investimento): some quando o dinheiro sai, e aí o registro é apagado.
     pub snapshot: bool,
+    /// Sem data de origem: guarda a da primeira importação, para não mudar só porque o dia passou.
+    pub keep_first_date: bool,
 }
 
 fn cents(amount: f64) -> i64 {
@@ -532,6 +534,7 @@ pub fn reserve_snapshots(accounts: &[Account], bank: &str, now_ms: i64) -> Vec<I
                     "externalId": format!("reserve:{}", reserve.identification),
                 }),
                 snapshot: true,
+                keep_first_date: true,
             }
         })
         .collect()
@@ -554,7 +557,9 @@ pub fn modality(investment: &Investment) -> &'static str {
     }
 }
 
-/// Investimentos viram `investment` com o saldo de hoje. Resgatados ou zerados ficam de fora.
+/// Investimentos viram `investment`, que no funnycoins é um aporte: valor aplicado (`amountOriginal`) na data da
+/// aplicação (`purchaseDate`). Sem esses dados, usa o saldo e a data da primeira importação.
+/// Resgatados ou zerados ficam de fora (e, se já tinham entrado, são apagados).
 pub fn investment_snapshots(investments: &[Investment], now_ms: i64) -> Vec<Imported> {
     investments
         .iter()
@@ -568,18 +573,22 @@ pub fn investment_snapshots(investments: &[Investment], now_ms: i64) -> Vec<Impo
                     name = format!("{name} · vence {:02}/{:02}/{}", day.day(), u8::from(day.month()), day.year());
                 }
             }
+            let applied =
+                investment.purchase_date.as_deref().or(investment.issue_date.as_deref()).and_then(parse_date_ms);
+            let amount = investment.amount_original.filter(|amount| *amount > 0.0).or(investment.balance);
             Imported {
                 kind: "investment",
                 external_id: format!("investment:{}", investment.id),
                 data: json!({
                     "name": name,
                     "modality": modality(investment),
-                    "amountCents": cents(investment.balance.unwrap_or_default()),
-                    "date": investment.date.as_deref().and_then(parse_date_ms).unwrap_or(now_ms),
+                    "amountCents": cents(amount.unwrap_or_default()),
+                    "date": applied.unwrap_or(now_ms),
                     "source": "pluggy",
                     "externalId": format!("investment:{}", investment.id),
                 }),
                 snapshot: true,
+                keep_first_date: applied.is_none(),
             }
         })
         .collect()
@@ -642,6 +651,7 @@ pub async fn import_item(
                     external_id: entry.external_id.clone(),
                     data: serde_json::to_value(&entry).map_err(ApiError::internal)?,
                     snapshot: false,
+                    keep_first_date: false,
                 }),
                 None if is_skipped(transaction) => skipped.push(transaction.id.clone()),
                 None => {}
@@ -674,7 +684,7 @@ pub async fn import_item(
                 .fetch_optional(&mut *tx)
                 .await?;
         // Saldo (reserva, investimento) leva a data da primeira importação, para não mudar só porque o dia passou.
-        if record.snapshot
+        if record.keep_first_date
             && let Some(date) = previous.as_ref().and_then(|old| old.0.get("date").cloned())
         {
             record.data["date"] = date;
@@ -1179,8 +1189,10 @@ mod tests {
     #[test]
     fn investimentos_viram_investment_com_o_saldo() {
         let list: Vec<Investment> = serde_json::from_value(json!([
+            // Campos como vieram do Itaú real: date é o dia do saldo, purchaseDate é a aplicação.
             { "id": "i1", "name": "CDB - ITAU UNIBANCO S.A.", "type": "FIXED_INCOME", "subtype": "CDB",
-              "balance": 1520.84, "date": "2026-09-09T00:00:00.000Z", "dueDate": "2031-09-09T00:00:00.000Z", "status": "ACTIVE" },
+              "balance": 1520.84, "amountOriginal": 1500, "date": "2026-11-26T00:00:00.000Z",
+              "purchaseDate": "2026-10-05T03:00:00.000Z", "dueDate": "2031-09-09T03:00:00.000Z", "status": "ACTIVE" },
             { "id": "i2", "name": "Tesouro IPCA+ 2035", "type": "FIXED_INCOME", "subtype": "TREASURY", "balance": 10.0 },
             { "id": "i3", "name": "Resgatado", "type": "FIXED_INCOME", "subtype": "CDB", "balance": 0.0 },
             { "id": "i4", "name": "Fundo", "type": "MUTUAL_FUND", "balance": 5.0, "status": "TOTAL_WITHDRAWAL" },
@@ -1190,10 +1202,16 @@ mod tests {
         assert_eq!(snapshots.len(), 2);
         let cdb = &snapshots[0].data;
         assert_eq!(cdb["name"], "CDB - ITAU UNIBANCO S.A. · vence 09/09/2031");
-        assert_eq!((cdb["modality"].as_str(), cdb["amountCents"].as_i64()), (Some("cdb"), Some(152_084)));
-        assert_eq!(cdb["date"], parse_date_ms("2026-09-09").unwrap());
+        assert_eq!((cdb["modality"].as_str(), cdb["amountCents"].as_i64()), (Some("cdb"), Some(150_000)));
+        assert_eq!(cdb["date"], parse_date_ms("2026-10-05T03:00:00Z").unwrap());
+        assert!(!snapshots[0].keep_first_date);
+        // Sem valor aplicado nem data da aplicação: saldo e data da primeira importação.
         assert_eq!(snapshots[1].data["modality"], "tesouroIPCA");
-        assert_eq!(snapshots[1].data["date"], 1000);
+        assert_eq!(
+            (snapshots[1].data["amountCents"].as_i64(), snapshots[1].data["date"].as_i64()),
+            (Some(1000), Some(1000))
+        );
+        assert!(snapshots[1].keep_first_date);
     }
 
     #[test]
