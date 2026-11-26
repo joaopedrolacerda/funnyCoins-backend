@@ -111,9 +111,16 @@ async fn fake_transactions(
     fake.transaction_requests.lock().unwrap().push(query.clone());
     let account = query.get("accountId").cloned().unwrap_or_default();
     let all = fake.transactions.lock().unwrap().get(&account).cloned().unwrap_or_default();
-    let start: usize = query.get("after").and_then(|after| after.parse().ok()).unwrap_or(0);
+    // Cursor como o real: termina em "==" e vem codificado no `next`. Cursor mal codificado dá 400.
+    let start: usize = match query.get("after") {
+        None => 0,
+        Some(after) => match after.strip_prefix('c').and_then(|a| a.strip_suffix("==")).and_then(|a| a.parse().ok()) {
+            Some(start) => start,
+            None => return Err((StatusCode::BAD_REQUEST, axum::Json(json!({ "code": "INVALID_CURSOR" })))),
+        },
+    };
     let end = (start + 2).min(all.len());
-    let next = (end < all.len()).then(|| format!("?accountId={account}&after={end}"));
+    let next = (end < all.len()).then(|| format!("?accountId={account}&after=c{end}%3D%3D"));
     Ok(axum::Json(json!({ "results": all[start..end], "next": next })))
 }
 
@@ -315,7 +322,7 @@ async fn conectar_importa_as_transacoes_como_lancamentos(db: PgPool) {
     assert_eq!(list[0]["data"]["date"], 1_793_880_000_000_i64);
 
     let requests = fake.transaction_requests.lock().unwrap().clone();
-    assert!(requests.iter().any(|q| q.get("after").map(String::as_str) == Some("2")));
+    assert!(requests.iter().any(|q| q.get("after").map(String::as_str) == Some("c2==")));
     assert!(requests.iter().all(|q| q.get("dateFrom").is_some_and(|d| d.len() == 10)));
 
     let (status, body) = call(&app, "GET", "/v1/bank/items", Some(&token), None).await;

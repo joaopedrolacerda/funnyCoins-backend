@@ -236,15 +236,39 @@ impl Pluggy {
     }
 }
 
-/// O `next` vem como `?accountId=...&after=XYZ`. Pegamos só o `after`.
+/// O `next` vem como `?accountId=...&after=XYZ`, com o cursor já codificado para URL (`...%3D%3D`).
+/// Pegamos só o `after` e decodificamos, porque o `query()` do reqwest codifica de novo.
 fn cursor_from_next(next: &str) -> Option<String> {
     let query = next.split_once('?').map_or(next, |(_, query)| query);
     query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
         .find(|(key, _)| *key == "after")
-        .map(|(_, value)| value.to_string())
+        .map(|(_, value)| percent_decode(value))
         .filter(|value| !value.is_empty())
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -257,5 +281,9 @@ mod tests {
         assert_eq!(cursor_from_next("after=xyz"), Some("xyz".into()));
         assert_eq!(cursor_from_next("?accountId=a"), None);
         assert_eq!(cursor_from_next("?after="), None);
+        // Como vem da Pluggy de verdade: base64 com o "=" codificado.
+        assert_eq!(cursor_from_next("?accountId=a&after=YWJj%3D%3D"), Some("YWJj==".into()));
+        assert_eq!(cursor_from_next("?after=a%2Fb%2B"), Some("a/b+".into()));
+        assert_eq!(cursor_from_next("?after=100%"), Some("100%".into()));
     }
 }
