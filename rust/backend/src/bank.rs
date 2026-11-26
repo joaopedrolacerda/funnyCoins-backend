@@ -63,83 +63,121 @@ fn lower(text: Option<&str>) -> String {
 }
 
 /// Movimentos que não são receita nem gasto de verdade e ficam de fora:
-/// transferências entre contas do mesmo titular, aplicações e resgates, e o pagamento da fatura do cartão
-/// (os gastos do cartão já entram um por um, pela conta do cartão).
-fn is_internal_movement(category: &str) -> bool {
-    category.starts_with("same person transfer")
-        || category == "credit card payment"
-        || category.starts_with("investments")
-        || category.contains("automatic investment")
+/// transferências entre contas do mesmo titular (04), investimentos (03, menos os rendimentos 0306)
+/// e o pagamento da fatura do cartão (05100000), porque os gastos do cartão já entram um por um.
+/// Códigos conferidos em `GET /categories` da Pluggy em 26/11/2026. Sem código, vale o nome.
+fn is_internal_movement(category_id: &str, category: &str) -> bool {
+    if !category_id.is_empty() {
+        return category_id.starts_with("04")
+            || category_id == "05100000"
+            || (category_id.starts_with("03") && !category_id.starts_with("0306"));
+    }
+    category.starts_with("same person transfer") || category == "credit card payment" || category == "investments"
 }
 
-/// Categoria do funnycoins a partir da categoria da Pluggy (nome em inglês e código de 8 dígitos).
-/// Os nomes seguem a árvore de https://docs.pluggy.ai/en/docs/products/transaction-categorization.
+/// Categoria do funnycoins a partir do código de 8 dígitos da Pluggy. Sem código, tenta pelo nome em inglês.
 pub fn map_category(kind: &str, category: Option<&str>, category_id: Option<&str>) -> &'static str {
-    let name = lower(category);
     let id = category_id.unwrap_or_default();
-    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
-
     if kind == "income" {
-        return if id.starts_with("0101") || has(&["salary"]) {
-            "salary"
-        } else if has(&["entrepreneurial"]) {
-            "freelance"
-        } else {
-            "otherIncome"
+        return match id {
+            _ if id.starts_with("0101") => "salary",
+            _ if id.starts_with("0103") => "freelance",
+            "" => match lower(category).as_str() {
+                "salary" => "salary",
+                "entrepreneurial activities" => "freelance",
+                _ => "otherIncome",
+            },
+            _ => "otherIncome",
         };
     }
+    if id.is_empty() {
+        return map_expense_by_name(&lower(category));
+    }
+    let prefix = |p: &str| id.starts_with(p);
+    if prefix("0702") {
+        "education"
+    } else if prefix("10") || prefix("11") {
+        "food"
+    } else if prefix("19") {
+        "transport"
+    } else if prefix("17") {
+        "housing"
+    } else if prefix("18") || prefix("0703") {
+        "health"
+    } else if prefix("0704") || prefix("09") || prefix("12") || prefix("14") || prefix("21") {
+        "leisure"
+    } else if prefix("0701") || prefix("02") || prefix("06") || prefix("15") || prefix("16") || prefix("20") {
+        "bills"
+    } else {
+        // Compras (08), transferências a terceiros (05), doações (13) e "Other" (99999999).
+        "otherExpense"
+    }
+}
 
+/// Reserva para quando a transação vem só com o nome (ou sem categoria nenhuma).
+fn map_expense_by_name(name: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
     if has(&["education", "online courses", "university", "school", "kindergarten"]) {
         "education"
-    } else if has(&["groceries", "food", "eating out", "restaurant", "supermarket"]) {
+    } else if has(&["groceries", "food", "eating out"]) {
         "food"
-    } else if has(&[
-        "transportation",
-        "taxi",
-        "ride-hailing",
-        "public transport",
-        "car rental",
-        "bicycle",
-        "automotive",
-        "gas station",
-        "parking",
-        "toll",
-        "vehicle",
-        "traffic",
-    ]) {
-        "transport"
-    } else if has(&["housing", "rent", "houseware", "urban land", "utilities", "water", "electricity"]) {
-        "housing"
-    } else if has(&["health", "dentist", "pharmacy", "optometry", "hospital", "wellness"]) {
-        "health"
-    } else if has(&["leisure", "travel", "tickets", "digital services", "streaming", "gaming", "gambling"]) {
-        "leisure"
-    } else if name == "tv"
-        || has(&[
-            "telecommunication",
-            "internet",
-            "mobile",
-            "services",
-            "bank fees",
-            "taxes",
-            "insurance",
-            "legal obligations",
-        ])
+    } else if has(&["transportation", "taxi", "public transport", "car rental", "automotive", "gas station", "parking"])
     {
+        "transport"
+    } else if has(&["housing", "rent", "houseware", "utilities", "water", "electricity"]) {
+        "housing"
+    } else if has(&["health", "dentist", "pharmacy", "hospital", "wellness", "gym"]) {
+        "health"
+    } else if has(&["leisure", "travel", "tickets", "streaming", "gaming"]) {
+        "leisure"
+    } else if has(&["telecommunication", "internet", "mobile", "bank fees", "taxes", "insurance"]) {
         "bills"
     } else {
         "otherExpense"
     }
 }
 
+/// Como saber se uma transação é saída.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Flow {
+    /// Conta corrente: `DEBIT` é saída, `CREDIT` é entrada.
+    ByType,
+    /// Cartão: o `type` não é confiável (o sandbox manda compras como `CREDIT` negativas, a documentação diz
+    /// que compra é positiva). Gasto é o sinal da maioria das transações da conta; o sinal oposto é estorno.
+    Card { expense_is_negative: bool },
+}
+
+impl Flow {
+    pub fn for_account(account_kind: &str, transactions: &[Transaction]) -> Self {
+        if account_kind != "CREDIT" {
+            return Self::ByType;
+        }
+        let relevant = transactions.iter().filter(|t| {
+            !is_internal_movement(t.category_id.as_deref().unwrap_or_default(), &lower(t.category.as_deref()))
+        });
+        let (negative, positive) =
+            relevant.fold((0, 0), |(n, p), t| if t.amount < 0.0 { (n + 1, p) } else { (n, p + 1) });
+        Self::Card { expense_is_negative: negative >= positive }
+    }
+
+    fn is_expense(self, transaction: &Transaction) -> bool {
+        match self {
+            Self::ByType => transaction.kind != "CREDIT",
+            Self::Card { expense_is_negative } => (transaction.amount < 0.0) == expense_is_negative,
+        }
+    }
+}
+
 /// Converte uma transação. `None` quando ela não deve entrar (pendente, valor zero ou movimento interno).
-pub fn convert(transaction: &Transaction) -> Option<ImportedEntry> {
+pub fn convert(transaction: &Transaction, flow: Flow) -> Option<ImportedEntry> {
     if transaction.status.as_deref() == Some("PENDING") {
         // A Pluggy mantém o id quando ela é lançada: entra na próxima importação.
         return None;
     }
-    let category = lower(transaction.category.as_deref());
-    if is_internal_movement(&category) {
+    if is_internal_movement(
+        transaction.category_id.as_deref().unwrap_or_default(),
+        &lower(transaction.category.as_deref()),
+    ) {
         return None;
     }
     let amount_cents = (transaction.amount.abs() * 100.0).round() as i64;
@@ -147,7 +185,7 @@ pub fn convert(transaction: &Transaction) -> Option<ImportedEntry> {
         return None;
     }
     let date = parse_date_ms(&transaction.date)?;
-    let kind = if transaction.kind == "CREDIT" { "income" } else { "expense" };
+    let kind = if flow.is_expense(transaction) { "expense" } else { "income" };
     let title = transaction
         .description
         .as_deref()
@@ -226,7 +264,8 @@ pub async fn import_item(
     let mut entries = Vec::new();
     for account in &accounts {
         let transactions = pluggy.transactions(&account.id, &since).await.map_err(pluggy_error)?;
-        entries.extend(transactions.iter().filter_map(convert));
+        let flow = Flow::for_account(&account.kind, &transactions);
+        entries.extend(transactions.iter().filter_map(|transaction| convert(transaction, flow)));
     }
 
     let mut summary = ImportSummary::default();
@@ -560,9 +599,13 @@ mod tests {
         }
     }
 
+    fn bank(transaction: &Transaction) -> Option<ImportedEntry> {
+        convert(transaction, Flow::ByType)
+    }
+
     #[test]
     fn converte_gasto_em_centavos_e_milissegundos() {
-        let entry = convert(&transaction("DEBIT", -42.355, Some("Eating out"), Some("11010000"))).unwrap();
+        let entry = bank(&transaction("DEBIT", -42.355, Some("Eating out"), Some("11010000"))).unwrap();
         assert_eq!(entry.title, "PADARIA DO ZE");
         assert_eq!(entry.amount_cents, 4236);
         assert_eq!(entry.kind, "expense");
@@ -573,31 +616,55 @@ mod tests {
 
     #[test]
     fn credito_vira_entrada_e_salario_e_reconhecido() {
-        let entry = convert(&transaction("CREDIT", 8500.0, Some("Salary"), Some("01010000"))).unwrap();
+        let entry = bank(&transaction("CREDIT", 8500.0, Some("Salary"), Some("01010000"))).unwrap();
         assert_eq!((entry.kind.as_str(), entry.category.as_str(), entry.amount_cents), ("income", "salary", 850_000));
-        let pix = convert(&transaction("CREDIT", 50.0, Some("Transfer - PIX"), Some("05070000"))).unwrap();
+        let pix = bank(&transaction("CREDIT", 50.0, Some("Transfer - PIX"), Some("05070000"))).unwrap();
         assert_eq!(pix.category, "otherIncome");
     }
 
     #[test]
-    fn mapeia_as_categorias_de_gasto() {
+    fn mapeia_as_categorias_de_gasto_pelo_codigo() {
+        // Códigos e nomes reais de GET /categories.
+        let cases = [
+            ("17010000", "housing"),      // Rent
+            ("17020003", "housing"),      // Utilities > Gas
+            ("10000000", "food"),         // Groceries
+            ("11020000", "food"),         // Food delivery
+            ("19030000", "transport"),    // Car rental
+            ("19050001", "transport"),    // Gas stations
+            ("18020000", "health"),       // Pharmacy
+            ("07030001", "health"),       // Gyms and fitness centers
+            ("07020002", "education"),    // University
+            ("07040003", "leisure"),      // Cinema, theater and concerts
+            ("09020000", "leisure"),      // Video streaming
+            ("12010000", "leisure"),      // Airport and airlines
+            ("07010003", "bills"),        // TV
+            ("16010000", "bills"),        // Account fees
+            ("200300000", "bills"),       // Health insurance
+            ("02020000", "bills"),        // Interests charged
+            ("05080000", "otherExpense"), // Transfer - TED
+            ("08040000", "otherExpense"), // Clothing
+            ("99999999", "otherExpense"), // Other
+        ];
+        for (id, expected) in cases {
+            assert_eq!(map_category("expense", Some("ignorado"), Some(id)), expected, "{id}");
+        }
+        assert_eq!(map_category("income", None, Some("01010000")), "salary");
+        assert_eq!(map_category("income", None, Some("01030000")), "freelance");
+        assert_eq!(map_category("income", None, Some("05070000")), "otherIncome");
+    }
+
+    #[test]
+    fn sem_codigo_mapeia_pelo_nome() {
         let cases = [
             ("Rent", "housing"),
             ("Car rental", "transport"),
-            ("TV", "bills"),
-            ("Urban land and building tax", "housing"),
             ("Electricity", "housing"),
-            ("Groceries", "food"),
             ("Food delivery", "food"),
-            ("Taxi and ride-hailing", "transport"),
-            ("Gas stations", "transport"),
             ("Pharmacy", "health"),
-            ("University", "education"),
             ("Online Courses", "education"),
-            ("Travel", "leisure"),
-            ("Digital services", "leisure"),
+            ("Video streaming", "leisure"),
             ("Mobile", "bills"),
-            ("Bank fees", "bills"),
             ("Transfer - TED", "otherExpense"),
         ];
         for (name, expected) in cases {
@@ -609,17 +676,44 @@ mod tests {
     }
 
     #[test]
+    fn no_cartao_gasto_e_o_sinal_da_maioria() {
+        // Como no sandbox da Pluggy: compras chegam como CREDIT com valor negativo.
+        let mut purchases: Vec<Transaction> =
+            (0..3).map(|_| transaction("CREDIT", -55.9, Some("Video streaming"), Some("09020000"))).collect();
+        let refund = transaction("DEBIT", 55.9, Some("Video streaming"), Some("09020000"));
+        let payment = transaction("DEBIT", 900.0, Some("Credit card payment"), Some("05100000"));
+        purchases.extend([refund.clone(), payment.clone(), payment.clone(), payment]);
+        let flow = Flow::for_account("CREDIT", &purchases);
+        assert_eq!(flow, Flow::Card { expense_is_negative: true });
+        assert_eq!(convert(&purchases[0], flow).unwrap().kind, "expense");
+        assert_eq!(convert(&refund, flow).unwrap().kind, "income");
+
+        // Como diz a documentação: compra positiva.
+        let docs = vec![transaction("DEBIT", 30.0, None, None), transaction("DEBIT", 12.0, None, None)];
+        let flow = Flow::for_account("CREDIT", &docs);
+        assert_eq!(flow, Flow::Card { expense_is_negative: false });
+        assert_eq!(convert(&docs[0], flow).unwrap().kind, "expense");
+
+        assert_eq!(Flow::for_account("BANK", &docs), Flow::ByType);
+    }
+
+    #[test]
     fn deixa_de_fora_pendentes_e_movimentos_internos() {
         let mut pending = transaction("DEBIT", -10.0, None, None);
         pending.status = Some("PENDING".into());
-        assert!(convert(&pending).is_none());
-        assert!(convert(&transaction("DEBIT", -900.0, Some("Credit card payment"), None)).is_none());
-        assert!(convert(&transaction("DEBIT", -900.0, Some("Same person transfer - PIX"), None)).is_none());
-        assert!(convert(&transaction("DEBIT", -900.0, Some("Investments"), None)).is_none());
-        assert!(convert(&transaction("DEBIT", 0.001, None, None)).is_none());
+        assert!(bank(&pending).is_none());
+        assert!(bank(&transaction("DEBIT", -900.0, Some("Credit card payment"), None)).is_none());
+        assert!(bank(&transaction("DEBIT", -900.0, Some("Same person transfer - PIX"), None)).is_none());
+        assert!(bank(&transaction("DEBIT", -900.0, Some("Investments"), None)).is_none());
+        assert!(bank(&transaction("DEBIT", -900.0, Some("Fixed income"), Some("03020000"))).is_none());
+        assert!(bank(&transaction("DEBIT", -900.0, Some("x"), Some("05100000"))).is_none());
+        assert!(
+            bank(&transaction("CREDIT", 9.0, Some("Proceeds interests and dividends"), Some("03060000"))).is_some()
+        );
+        assert!(bank(&transaction("DEBIT", 0.001, None, None)).is_none());
         let mut no_title = transaction("DEBIT", -1.0, None, None);
         no_title.description = None;
-        assert_eq!(convert(&no_title).unwrap().title, "Transação do banco");
+        assert_eq!(bank(&no_title).unwrap().title, "Transação do banco");
     }
 
     #[test]

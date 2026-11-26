@@ -156,7 +156,8 @@ fn sandbox_transactions(fake: &Fake, item: &str) {
     );
     map.insert(
         format!("{item}-cartao"),
-        vec![tx("t-netflix", "2026-11-07T12:00:00.000Z", "NETFLIX.COM", 55.9, "DEBIT", Some("Video streaming"))],
+        // Como no sandbox real: compra no cartão chega como CREDIT com valor negativo.
+        vec![tx("t-netflix", "2026-11-07T12:00:00.000Z", "NETFLIX.COM", -55.9, "CREDIT", Some("Video streaming"))],
     );
 }
 

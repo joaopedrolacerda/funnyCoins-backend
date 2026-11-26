@@ -100,12 +100,17 @@ Atrás de um proxy, defina `CLIENT_IP_HEADER` (no Railway, `x-real-ip`). Sem iss
   - `bank_transactions.imported` guarda o que foi gravado. Uma mudança na Pluggy só atualiza o registro se o usuário
     não editou nem apagou o lançamento.
   - Ficam de fora: pendentes, pagamento de fatura, transferência entre contas do mesmo titular e investimentos.
-  - CREDIT vira `income`, DEBIT vira `expense`. A categoria sai do nome em inglês da Pluggy (`map_category`).
+  - Conta corrente: CREDIT vira `income`, DEBIT vira `expense`.
+  - Cartão: o `type` não serve (no sandbox, compra vem como CREDIT com valor negativo). Gasto é o sinal da maioria
+    das transações do cartão, e o sinal oposto é estorno (`Flow::for_account`).
+  - Categoria pelo código de 8 dígitos da Pluggy (`map_category`; códigos conferidos em `GET /categories` em 26/11/2026).
+    Sem código, usa o nome em inglês.
+  - Conferido com o sandbox real (conector Pluggy Bank, id 2): 51 transações, 47 importadas, as 4 faturas ficaram de fora.
 - Plano grátis: conector MeuPluggy, só para as contas do próprio dono da conta Pluggy, sem uso comercial.
   Para abrir a outros usuários é preciso o plano pago.
 
 ## Decisões em aberto
-- Open Finance: o sinal de `amount` e o `type` das compras no cartão ainda não foram conferidos com dados reais da Pluggy.
+- Open Finance: falta conferir com um banco real (conector MeuPluggy) e ver se os webhooks chegam nesse plano.
 - Client IDs da Apple (Services ID para o site) e do Google.
 - Login com Apple no site: o backend já aceita o token, mas o site ainda não tem o botão.
 - Dois aparelhos que fizerem o cadastro inicial antes de sincronizar vão criar dois perfis. Definir se os perfis devem ser mesclados.
