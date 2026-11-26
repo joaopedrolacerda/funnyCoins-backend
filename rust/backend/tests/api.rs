@@ -37,6 +37,7 @@ fn test_state(db: PgPool, allow_dev_login: bool) -> AppState {
         allow_dev_login,
         limits: Arc::new(Limits::default()),
         client_ip_header: Some("x-real-ip".into()),
+        pluggy: None,
     }
 }
 

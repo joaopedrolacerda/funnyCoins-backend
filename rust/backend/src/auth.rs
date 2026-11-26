@@ -248,6 +248,7 @@ pub async fn logout(State(state): State<AppState>, user: AuthUser) -> Result<Sta
 
 /// Apaga o usuário e tudo dele de forma definitiva.
 pub async fn delete_account(State(state): State<AppState>, user: AuthUser) -> Result<StatusCode, ApiError> {
+    crate::bank::forget_user_items(&state, user.id).await;
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user.id).execute(&state.db).await?;
     Ok(StatusCode::NO_CONTENT)
 }

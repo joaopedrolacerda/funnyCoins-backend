@@ -1,10 +1,12 @@
 //! Backend de sincronização do MyApp. Contrato em `shared/API.md`.
 
 pub mod auth;
+pub mod bank;
 pub mod contract;
 pub mod error;
 pub mod identity;
 pub mod limit;
+pub mod pluggy;
 pub mod sync;
 
 use std::path::{Path, PathBuf};
@@ -23,6 +25,7 @@ use tower_http::trace::TraceLayer;
 use crate::error::ApiError;
 use crate::identity::Provider;
 use crate::limit::Limits;
+use crate::pluggy::{Pluggy, PluggyConfig};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -34,6 +37,8 @@ pub struct AppState {
     pub limits: Arc<Limits>,
     /// Cabeçalho com o IP real quando há um proxy na frente. Vazio usa o IP da conexão.
     pub client_ip_header: Option<String>,
+    /// Open Finance pela Pluggy. `None` quando as variáveis `PLUGGY_*` não estão definidas.
+    pub pluggy: Option<Arc<Pluggy>>,
 }
 
 /// Configuração lida das variáveis de ambiente.
@@ -48,6 +53,7 @@ pub struct Config {
     /// Pasta do site gerado por `npm run build`. Vazio serve só a API.
     pub static_dir: Option<PathBuf>,
     pub client_ip_header: Option<String>,
+    pub pluggy: Option<PluggyConfig>,
 }
 
 fn list(name: &str) -> Vec<String> {
@@ -75,6 +81,7 @@ impl Config {
             cors_origins: list("CORS_ORIGINS"),
             static_dir: std::env::var("STATIC_DIR").ok().filter(|dir| !dir.is_empty()).map(PathBuf::from),
             client_ip_header: std::env::var("CLIENT_IP_HEADER").ok().filter(|name| !name.is_empty()),
+            pluggy: PluggyConfig::from_env(),
         }
     }
 }
@@ -101,6 +108,11 @@ pub fn app(state: AppState, cors_origins: &[String], static_dir: Option<&Path>) 
         .route("/v1/auth/logout", post(auth::logout))
         .route("/v1/sync", post(sync::sync))
         .route("/v1/account", delete(auth::delete_account))
+        .route("/v1/bank/connect-token", post(bank::connect_token))
+        .route("/v1/bank/items", get(bank::list_items).post(bank::register_item))
+        .route("/v1/bank/items/{id}", delete(bank::delete_item))
+        .route("/v1/bank/items/{id}/refresh", post(bank::refresh_item))
+        .route("/v1/bank/webhook", post(bank::webhook))
         .route("/v1/{*rest}", any(api_not_found));
     if let Some(dir) = static_dir {
         router = router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))));

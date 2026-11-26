@@ -40,6 +40,8 @@ O Rust fica em `~/.cargo/bin`. Se `cargo` não for encontrado, rode `export PATH
   - `DATABASE_URL=${{Postgres.DATABASE_URL}}`
   - `CLIENT_IP_HEADER=x-real-ip`
   - `CORS_ORIGINS` com o endereço do site (separado por vírgulas, se houver mais de um).
+  - Open Finance (opcional): `PLUGGY_CLIENT_ID`, `PLUGGY_CLIENT_SECRET`, `PLUGGY_WEBHOOK_URL`
+    (`https://funnycoins-production.up.railway.app/v1/bank/webhook`) e `PLUGGY_WEBHOOK_SECRET` (`whsec_...`, do dashboard).
   - Não defina `ALLOW_DEV_LOGIN` nem `STATIC_DIR` em produção.
   - O Railway define `PORT` sozinho.
 - As migrações rodam sozinhas ao iniciar.
@@ -48,20 +50,23 @@ O Rust fica em `~/.cargo/bin`. Se `cargo` não for encontrado, rode `export PATH
 ```
 rust/                     workspace Cargo
   backend/                Axum + SQLx + PostgreSQL
-    migrations/           esquema: users, identities, sessions, records
+    migrations/           esquema: users, identities, sessions, records, bank_items, bank_transactions
     src/lib.rs            configuração (variáveis), rotas, CORS, site estático opcional
     src/sync.rs           POST /v1/sync
     src/auth.rs           login (código da conta, Apple, Google, dev), sessões, logout, exclusão de conta
     src/identity.rs       validação dos JWT da Apple e do Google
     src/limit.rs          limite de tentativas por IP
+    src/pluggy.rs         cliente da API da Pluggy (Open Finance)
+    src/bank.rs           /v1/bank/*: conexão de bancos, importação de transações, webhook
     tests/api.rs          testes da API contra o Postgres; keys/ tem a chave RSA só de teste
+    tests/bank.rs         testes do Open Finance contra uma Pluggy falsa local
 ```
 
 - A pasta `rust/rules` (regras do jogo em Rust, compiladas para o WASM do site) sumiu em 13/11/2026 e saiu do workspace.
   O site usa o WASM já gerado, que fica no repositório dele.
 - Autenticação pelo cabeçalho `Authorization: Bearer <token>`, sem cookies. Por isso o site pode ficar em outra origem, só com CORS.
 - Variáveis: `DATABASE_URL`, `BIND` (ou só `PORT`), `APPLE_CLIENT_IDS`, `GOOGLE_CLIENT_IDS`, `ALLOW_DEV_LOGIN`,
-  `CORS_ORIGINS`, `STATIC_DIR` e `CLIENT_IP_HEADER`.
+  `CORS_ORIGINS`, `STATIC_DIR`, `CLIENT_IP_HEADER` e as `PLUGGY_*`.
 
 ### Login
 - **Principal: código da conta.**
@@ -84,7 +89,23 @@ Atrás de um proxy, defina `CLIENT_IP_HEADER` (no Railway, `x-real-ip`). Sem iss
 - Conflitos: vence o `updatedAt` mais recente.
 - Dinheiro em centavos, datas em milissegundos.
 
+### Open Finance (Pluggy)
+- Agregador: Pluggy (https://docs.pluggy.ai). O segredo fica só aqui. Sem `PLUGGY_CLIENT_ID`, as rotas `/v1/bank/*` respondem 404.
+- Fluxo: o cliente pede `POST /v1/bank/connect-token`, abre o Pluggy Connect com ele e, no `onSuccess`,
+  manda `POST /v1/bank/items { itemId }`. O servidor confere que o item tem `clientUserId` = id do usuário e importa.
+- Outras rotas: `GET /v1/bank/items`, `POST /v1/bank/items/{id}/refresh`, `DELETE /v1/bank/items/{id}` e
+  `POST /v1/bank/webhook` (assinatura `X-Pluggy-Signature` conferida quando há `PLUGGY_WEBHOOK_SECRET`).
+- Importação: transações dos últimos 365 dias viram `cashEntry` na tabela `records`, e chegam aos clientes pelo `/v1/sync`.
+  - id do registro = UUID v5 de (usuário, id da transação): importar de novo não duplica.
+  - `bank_transactions.imported` guarda o que foi gravado. Uma mudança na Pluggy só atualiza o registro se o usuário
+    não editou nem apagou o lançamento.
+  - Ficam de fora: pendentes, pagamento de fatura, transferência entre contas do mesmo titular e investimentos.
+  - CREDIT vira `income`, DEBIT vira `expense`. A categoria sai do nome em inglês da Pluggy (`map_category`).
+- Plano grátis: conector MeuPluggy, só para as contas do próprio dono da conta Pluggy, sem uso comercial.
+  Para abrir a outros usuários é preciso o plano pago.
+
 ## Decisões em aberto
+- Open Finance: o sinal de `amount` e o `type` das compras no cartão ainda não foram conferidos com dados reais da Pluggy.
 - Client IDs da Apple (Services ID para o site) e do Google.
 - Login com Apple no site: o backend já aceita o token, mas o site ainda não tem o botão.
 - Dois aparelhos que fizerem o cadastro inicial antes de sincronizar vão criar dois perfis. Definir se os perfis devem ser mesclados.

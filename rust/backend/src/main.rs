@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use myapp_backend::identity::Provider;
 use myapp_backend::limit::Limits;
+use myapp_backend::pluggy::Pluggy;
 use myapp_backend::{AppState, Config, app};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
@@ -17,15 +18,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = PgPoolOptions::new().max_connections(10).connect(&config.database_url).await?;
     sqlx::migrate!("./migrations").run(&db).await?;
 
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
     let state = AppState {
         db,
-        http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?,
+        pluggy: config.pluggy.clone().map(|pluggy| Arc::new(Pluggy::new(pluggy, http.clone()))),
+        http,
         apple: Arc::new(Provider::apple(config.apple_client_ids.clone())),
         google: Arc::new(Provider::google(config.google_client_ids.clone())),
         allow_dev_login: config.allow_dev_login,
         limits: Arc::new(Limits::default()),
         client_ip_header: config.client_ip_header.clone(),
     };
+    match &state.pluggy {
+        Some(_) => tracing::info!("conexão com bancos (Pluggy) ligada"),
+        None => tracing::info!("PLUGGY_CLIENT_ID vazio: conexão com bancos desligada"),
+    }
     if state.allow_dev_login {
         tracing::warn!("login de desenvolvimento ligado: não use em produção");
     }

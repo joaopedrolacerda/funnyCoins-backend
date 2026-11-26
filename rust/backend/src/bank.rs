@@ -1,0 +1,661 @@
+//! Open Finance pela Pluggy: conexão de bancos e importação de transações como `cashEntry`.
+//!
+//! - `POST /v1/bank/connect-token`: token para abrir o widget da Pluggy no app ou no site.
+//! - `POST /v1/bank/items`: o cliente avisa que conectou um banco; o servidor confere e importa.
+//! - `GET /v1/bank/items`: bancos conectados.
+//! - `POST /v1/bank/items/{id}/refresh`: importa de novo.
+//! - `DELETE /v1/bank/items/{id}`: desconecta (revoga o consentimento) e mantém o que já foi importado.
+//! - `POST /v1/bank/webhook`: avisos da Pluggy. O aviso é só um sinal: os dados vêm sempre da API.
+//!
+//! As transações viram registros comuns da tabela `records`, então chegam ao app e ao site pelo `/v1/sync`.
+//! O id do registro sai de (usuário, id da transação), por isso importar de novo não duplica.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use sqlx::types::Json as DbJson;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::AuthUser;
+use crate::error::ApiError;
+use crate::pluggy::{Account, Pluggy, PluggyError, Transaction};
+
+/// Namespace dos UUID v5 dos registros importados. Não mude: mudaria os ids e duplicaria tudo.
+const IMPORT_NAMESPACE: Uuid = Uuid::from_u128(0x6b1f_2c0e_9a4d_4e1b_8f3a_5c7d_0e2f_1a90);
+
+/// Quantos dias para trás buscamos. O Open Finance entrega até 12 meses.
+const HISTORY_DAYS: i64 = 365;
+
+/// Tempo que o webhook espera a importação antes de responder. A Pluggy exige resposta em 10 segundos.
+const WEBHOOK_WAIT: Duration = Duration::from_secs(8);
+
+// ---------------------------------------------------------------------------------------------
+// Conversão de transação da Pluggy para `cashEntry`
+// ---------------------------------------------------------------------------------------------
+
+/// `data` de um `cashEntry`, mais a origem. Campos a mais são guardados e ignorados pelos clientes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedEntry {
+    pub title: String,
+    pub amount_cents: i64,
+    pub date: i64,
+    /// `income` ou `expense`.
+    pub kind: String,
+    pub category: String,
+    pub source: String,
+    pub external_id: String,
+}
+
+fn lower(text: Option<&str>) -> String {
+    text.unwrap_or_default().trim().to_lowercase()
+}
+
+/// Movimentos que não são receita nem gasto de verdade e ficam de fora:
+/// transferências entre contas do mesmo titular, aplicações e resgates, e o pagamento da fatura do cartão
+/// (os gastos do cartão já entram um por um, pela conta do cartão).
+fn is_internal_movement(category: &str) -> bool {
+    category.starts_with("same person transfer")
+        || category == "credit card payment"
+        || category.starts_with("investments")
+        || category.contains("automatic investment")
+}
+
+/// Categoria do funnycoins a partir da categoria da Pluggy (nome em inglês e código de 8 dígitos).
+/// Os nomes seguem a árvore de https://docs.pluggy.ai/en/docs/products/transaction-categorization.
+pub fn map_category(kind: &str, category: Option<&str>, category_id: Option<&str>) -> &'static str {
+    let name = lower(category);
+    let id = category_id.unwrap_or_default();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+
+    if kind == "income" {
+        return if id.starts_with("0101") || has(&["salary"]) {
+            "salary"
+        } else if has(&["entrepreneurial"]) {
+            "freelance"
+        } else {
+            "otherIncome"
+        };
+    }
+
+    if has(&["education", "online courses", "university", "school", "kindergarten"]) {
+        "education"
+    } else if has(&["groceries", "food", "eating out", "restaurant", "supermarket"]) {
+        "food"
+    } else if has(&[
+        "transportation",
+        "taxi",
+        "ride-hailing",
+        "public transport",
+        "car rental",
+        "bicycle",
+        "automotive",
+        "gas station",
+        "parking",
+        "toll",
+        "vehicle",
+        "traffic",
+    ]) {
+        "transport"
+    } else if has(&["housing", "rent", "houseware", "urban land", "utilities", "water", "electricity"]) {
+        "housing"
+    } else if has(&["health", "dentist", "pharmacy", "optometry", "hospital", "wellness"]) {
+        "health"
+    } else if has(&["leisure", "travel", "tickets", "digital services", "streaming", "gaming", "gambling"]) {
+        "leisure"
+    } else if name == "tv"
+        || has(&[
+            "telecommunication",
+            "internet",
+            "mobile",
+            "services",
+            "bank fees",
+            "taxes",
+            "insurance",
+            "legal obligations",
+        ])
+    {
+        "bills"
+    } else {
+        "otherExpense"
+    }
+}
+
+/// Converte uma transação. `None` quando ela não deve entrar (pendente, valor zero ou movimento interno).
+pub fn convert(transaction: &Transaction) -> Option<ImportedEntry> {
+    if transaction.status.as_deref() == Some("PENDING") {
+        // A Pluggy mantém o id quando ela é lançada: entra na próxima importação.
+        return None;
+    }
+    let category = lower(transaction.category.as_deref());
+    if is_internal_movement(&category) {
+        return None;
+    }
+    let amount_cents = (transaction.amount.abs() * 100.0).round() as i64;
+    if amount_cents == 0 {
+        return None;
+    }
+    let date = parse_date_ms(&transaction.date)?;
+    let kind = if transaction.kind == "CREDIT" { "income" } else { "expense" };
+    let title = transaction
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("Transação do banco")
+        .chars()
+        .take(120)
+        .collect();
+    Some(ImportedEntry {
+        title,
+        amount_cents,
+        date,
+        kind: kind.into(),
+        category: map_category(kind, transaction.category.as_deref(), transaction.category_id.as_deref()).into(),
+        source: "pluggy".into(),
+        external_id: transaction.id.clone(),
+    })
+}
+
+/// Data ISO 8601 em milissegundos. Aceita também só `AAAA-MM-DD`.
+pub fn parse_date_ms(text: &str) -> Option<i64> {
+    let parsed = OffsetDateTime::parse(text, &Rfc3339)
+        .or_else(|_| OffsetDateTime::parse(&format!("{text}T00:00:00Z"), &Rfc3339))
+        .ok()?;
+    Some((parsed.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+fn date_from(now: OffsetDateTime) -> String {
+    let day = (now - time::Duration::days(HISTORY_DAYS)).date();
+    format!("{:04}-{:02}-{:02}", day.year(), u8::from(day.month()), day.day())
+}
+
+pub fn record_id(user_id: Uuid, external_id: &str) -> Uuid {
+    Uuid::new_v5(&IMPORT_NAMESPACE, format!("pluggy:{user_id}:{external_id}").as_bytes())
+}
+
+fn now_ms() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Importação
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    pub created: usize,
+    pub updated: usize,
+}
+
+fn pluggy_error(error: PluggyError) -> ApiError {
+    ApiError::BadGateway(error.to_string())
+}
+
+fn pluggy_of(state: &AppState) -> Result<Arc<Pluggy>, ApiError> {
+    state.pluggy.clone().ok_or_else(|| ApiError::NotFound("conexão com bancos não está configurada".into()))
+}
+
+/// Busca contas e transações do item e grava como `cashEntry`.
+///
+/// Regras para não estragar o que o usuário fez:
+/// - transação nova: cria o registro;
+/// - transação que mudou na Pluggy: atualiza o registro só se ele ainda estiver como foi importado
+///   (se o usuário editou ou apagou, fica como ele deixou).
+pub async fn import_item(
+    state: &AppState,
+    pluggy: &Pluggy,
+    user_id: Uuid,
+    item_id: &str,
+) -> Result<ImportSummary, ApiError> {
+    let item = pluggy.item(item_id).await.map_err(pluggy_error)?;
+    let accounts: Vec<Account> = pluggy.accounts(item_id).await.map_err(pluggy_error)?;
+    let since = date_from(OffsetDateTime::now_utc());
+    let mut entries = Vec::new();
+    for account in &accounts {
+        let transactions = pluggy.transactions(&account.id, &since).await.map_err(pluggy_error)?;
+        entries.extend(transactions.iter().filter_map(convert));
+    }
+
+    let mut summary = ImportSummary::default();
+    let mut tx = state.db.begin().await?;
+    let mut seq: i64 = sqlx::query_scalar("SELECT last_seq FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let updated_at = now_ms();
+
+    for entry in entries {
+        let id = record_id(user_id, &entry.external_id);
+        let data = serde_json::to_value(&entry).map_err(ApiError::internal)?;
+        let previous: Option<DbJson<Value>> =
+            sqlx::query_scalar("SELECT imported FROM bank_transactions WHERE user_id = $1 AND external_id = $2")
+                .bind(user_id)
+                .bind(&entry.external_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        let written = match &previous {
+            Some(old) if old.0 == data => continue,
+            None => sqlx::query(
+                "INSERT INTO records (user_id, id, kind, updated_at, deleted_at, data, seq)
+                 VALUES ($1, $2, 'cashEntry', $3, NULL, $4, $5) ON CONFLICT (user_id, id) DO NOTHING",
+            )
+            .bind(user_id)
+            .bind(id)
+            .bind(updated_at)
+            .bind(DbJson(&data))
+            .bind(seq + 1)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected(),
+            Some(old) => sqlx::query(
+                "UPDATE records SET data = $3, updated_at = GREATEST(updated_at + 1, $4), seq = $5
+                 WHERE user_id = $1 AND id = $2 AND deleted_at IS NULL AND data = $6",
+            )
+            .bind(user_id)
+            .bind(id)
+            .bind(DbJson(&data))
+            .bind(updated_at)
+            .bind(seq + 1)
+            .bind(DbJson(&old.0))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected(),
+        };
+        if written == 1 {
+            seq += 1;
+            if previous.is_none() { summary.created += 1 } else { summary.updated += 1 }
+        }
+
+        sqlx::query(
+            "INSERT INTO bank_transactions (user_id, external_id, item_id, record_id, imported)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (user_id, external_id) DO UPDATE SET imported = EXCLUDED.imported",
+        )
+        .bind(user_id)
+        .bind(&entry.external_id)
+        .bind(item_id)
+        .bind(id)
+        .bind(DbJson(&data))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query("UPDATE users SET last_seq = $2 WHERE id = $1").bind(user_id).bind(seq).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE bank_items SET status = $3, connector_name = $4, last_synced_at = now()
+         WHERE item_id = $1 AND user_id = $2",
+    )
+    .bind(item_id)
+    .bind(user_id)
+    .bind(item.status.as_deref().unwrap_or("UPDATED"))
+    .bind(item.connector_name())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(summary)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rotas
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectTokenRequest {
+    /// Para reconectar um banco que pediu nova autorização.
+    #[serde(default)]
+    item_id: Option<String>,
+}
+
+async fn owned_item(state: &AppState, user_id: Uuid, item_id: &str) -> Result<(), ApiError> {
+    let found: Option<String> =
+        sqlx::query_scalar("SELECT item_id FROM bank_items WHERE item_id = $1 AND user_id = $2")
+            .bind(item_id)
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await?;
+    found.map(|_| ()).ok_or_else(|| ApiError::NotFound("banco conectado não encontrado".into()))
+}
+
+pub async fn connect_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    body: Option<Json<ConnectTokenRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    let pluggy = pluggy_of(&state)?;
+    let request = body.map(|Json(body)| body).unwrap_or_default();
+    if let Some(item_id) = &request.item_id {
+        owned_item(&state, user.id, item_id).await?;
+    }
+    let token = pluggy.connect_token(&user.id.to_string(), request.item_id.as_deref()).await.map_err(pluggy_error)?;
+    Ok(Json(json!({ "accessToken": token })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterItemRequest {
+    item_id: String,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct BankItem {
+    item_id: String,
+    connector_name: String,
+    status: String,
+    /// Milissegundos. `null` antes da primeira importação.
+    last_synced_at: Option<i64>,
+}
+
+/// Colunas de `BankItem`. Macro para poder montar a consulta com `concat!`, sem SQL dinâmico.
+macro_rules! item_columns {
+    () => {
+        "item_id, connector_name, status, (EXTRACT(EPOCH FROM last_synced_at) * 1000)::BIGINT AS last_synced_at"
+    };
+}
+
+async fn load_item(state: &AppState, item_id: &str) -> Result<BankItem, ApiError> {
+    Ok(sqlx::query_as(concat!("SELECT ", item_columns!(), " FROM bank_items WHERE item_id = $1"))
+        .bind(item_id)
+        .fetch_one(&state.db)
+        .await?)
+}
+
+/// Registra o banco que o widget acabou de conectar e faz a primeira importação.
+pub async fn register_item(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(request): Json<RegisterItemRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let pluggy = pluggy_of(&state)?;
+    let not_found = || ApiError::NotFound("banco conectado não encontrado".into());
+    let item = match pluggy.item(&request.item_id).await {
+        Ok(item) => item,
+        Err(error) if error.is_not_found() => return Err(not_found()),
+        Err(error) => return Err(pluggy_error(error)),
+    };
+    // O connect token leva o id do usuário. Um item de outra pessoa (ou criado fora do funnycoins) não entra.
+    if item.client_user_id.as_deref() != Some(user.id.to_string().as_str()) {
+        return Err(not_found());
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO bank_items (item_id, user_id, connector_name, status) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (item_id) DO UPDATE SET status = EXCLUDED.status WHERE bank_items.user_id = EXCLUDED.user_id",
+    )
+    .bind(&item.id)
+    .bind(user.id)
+    .bind(item.connector_name())
+    .bind(item.status.as_deref().unwrap_or("UPDATING"))
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Err(not_found());
+    }
+    let imported = import_item(&state, &pluggy, user.id, &item.id).await?;
+    Ok(Json(json!({ "item": load_item(&state, &item.id).await?, "imported": imported })))
+}
+
+pub async fn list_items(State(state): State<AppState>, user: AuthUser) -> Result<Json<Value>, ApiError> {
+    let items: Vec<BankItem> =
+        sqlx::query_as(concat!("SELECT ", item_columns!(), " FROM bank_items WHERE user_id = $1 ORDER BY created_at"))
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+pub async fn refresh_item(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(item_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let pluggy = pluggy_of(&state)?;
+    owned_item(&state, user.id, &item_id).await?;
+    let imported = import_item(&state, &pluggy, user.id, &item_id).await?;
+    Ok(Json(json!({ "item": load_item(&state, &item_id).await?, "imported": imported })))
+}
+
+pub async fn delete_item(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(item_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let pluggy = pluggy_of(&state)?;
+    owned_item(&state, user.id, &item_id).await?;
+    pluggy.delete_item(&item_id).await.map_err(pluggy_error)?;
+    sqlx::query("DELETE FROM bank_items WHERE item_id = $1").bind(&item_id).execute(&state.db).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ao excluir a conta: apaga os itens na Pluggy (revoga os consentimentos). Falhas só vão para o log.
+pub async fn forget_user_items(state: &AppState, user_id: Uuid) {
+    let Some(pluggy) = state.pluggy.clone() else { return };
+    let items: Vec<String> = match sqlx::query_scalar("SELECT item_id FROM bank_items WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(items) => items,
+        Err(error) => return tracing::warn!("não deu para listar os bancos do usuário: {error}"),
+    };
+    for item_id in items {
+        if let Err(error) = pluggy.delete_item(&item_id).await {
+            tracing::warn!("não deu para apagar o item {item_id} na Pluggy: {error}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Webhook
+// ---------------------------------------------------------------------------------------------
+
+/// Confere `X-Pluggy-Signature: t=<unix>,v1=<hex>`: HMAC-SHA256 de `<t>.<corpo>` com o segredo inteiro.
+pub fn verify_signature(secret: &str, header: Option<&str>, body: &[u8], now_unix: i64) -> bool {
+    let Some(header) = header else { return false };
+    let mut timestamp = None;
+    let mut signatures = Vec::new();
+    for part in header.split(',') {
+        match part.trim().split_once('=') {
+            Some(("t", value)) => timestamp = value.parse::<i64>().ok(),
+            Some(("v1", value)) => signatures.extend(hex::decode(value).ok()),
+            _ => {}
+        }
+    }
+    let Some(timestamp) = timestamp else { return false };
+    if (now_unix - timestamp).abs() > 5 * 60 {
+        return false;
+    }
+    signatures.iter().any(|signature| {
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { return false };
+        mac.update(format!("{timestamp}.").as_bytes());
+        mac.update(body);
+        mac.verify_slice(signature).is_ok()
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebhookEvent {
+    event: String,
+    #[serde(default)]
+    item_id: Option<String>,
+}
+
+pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<StatusCode, ApiError> {
+    let pluggy = pluggy_of(&state)?;
+    if let Some(secret) = &pluggy.config.webhook_secret {
+        let header = headers.get("x-pluggy-signature").and_then(|value| value.to_str().ok());
+        if !verify_signature(secret, header, &body, OffsetDateTime::now_utc().unix_timestamp()) {
+            return Err(ApiError::Unauthorized);
+        }
+    }
+    let Ok(event) = serde_json::from_slice::<WebhookEvent>(&body) else {
+        return Err(ApiError::BadRequest("aviso inválido".into()));
+    };
+    let Some(item_id) = event.item_id else { return Ok(StatusCode::OK) };
+    let user_id: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM bank_items WHERE item_id = $1")
+        .bind(&item_id)
+        .fetch_optional(&state.db)
+        .await?;
+    // Item que não conhecemos (ainda não registrado ou já desconectado): só confirma o recebimento.
+    let Some(user_id) = user_id else { return Ok(StatusCode::OK) };
+
+    match event.event.as_str() {
+        "item/deleted" => {
+            sqlx::query("DELETE FROM bank_items WHERE item_id = $1").bind(&item_id).execute(&state.db).await?;
+        }
+        "item/error" | "item/waiting_user_action" | "item/waiting_user_input" | "item/login_succeeded" => {
+            if let Ok(item) = pluggy.item(&item_id).await {
+                sqlx::query("UPDATE bank_items SET status = $2 WHERE item_id = $1")
+                    .bind(&item_id)
+                    .bind(item.status.as_deref().unwrap_or("OUTDATED"))
+                    .execute(&state.db)
+                    .await?;
+            }
+        }
+        "item/created" | "item/updated" | "transactions/created" | "transactions/updated" => {
+            let task_state = state.clone();
+            let task = tokio::spawn(async move {
+                if let Err(error) = import_item(&task_state, &pluggy, user_id, &item_id).await {
+                    tracing::warn!("importação do item {item_id} falhou: {error}");
+                }
+            });
+            // Espera um pouco para os casos rápidos; se demorar, a importação continua em segundo plano.
+            let _ = tokio::time::timeout(WEBHOOK_WAIT, task).await;
+        }
+        _ => {}
+    }
+    Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transaction(kind: &str, amount: f64, category: Option<&str>, category_id: Option<&str>) -> Transaction {
+        Transaction {
+            id: "tx-1".into(),
+            date: "2026-11-20T03:00:00.000Z".into(),
+            description: Some("  PADARIA DO ZE  ".into()),
+            amount,
+            kind: kind.into(),
+            status: Some("POSTED".into()),
+            category: category.map(String::from),
+            category_id: category_id.map(String::from),
+        }
+    }
+
+    #[test]
+    fn converte_gasto_em_centavos_e_milissegundos() {
+        let entry = convert(&transaction("DEBIT", -42.355, Some("Eating out"), Some("11010000"))).unwrap();
+        assert_eq!(entry.title, "PADARIA DO ZE");
+        assert_eq!(entry.amount_cents, 4236);
+        assert_eq!(entry.kind, "expense");
+        assert_eq!(entry.category, "food");
+        assert_eq!(entry.date, 1_795_143_600_000);
+        assert_eq!(entry.source, "pluggy");
+    }
+
+    #[test]
+    fn credito_vira_entrada_e_salario_e_reconhecido() {
+        let entry = convert(&transaction("CREDIT", 8500.0, Some("Salary"), Some("01010000"))).unwrap();
+        assert_eq!((entry.kind.as_str(), entry.category.as_str(), entry.amount_cents), ("income", "salary", 850_000));
+        let pix = convert(&transaction("CREDIT", 50.0, Some("Transfer - PIX"), Some("05070000"))).unwrap();
+        assert_eq!(pix.category, "otherIncome");
+    }
+
+    #[test]
+    fn mapeia_as_categorias_de_gasto() {
+        let cases = [
+            ("Rent", "housing"),
+            ("Car rental", "transport"),
+            ("TV", "bills"),
+            ("Urban land and building tax", "housing"),
+            ("Electricity", "housing"),
+            ("Groceries", "food"),
+            ("Food delivery", "food"),
+            ("Taxi and ride-hailing", "transport"),
+            ("Gas stations", "transport"),
+            ("Pharmacy", "health"),
+            ("University", "education"),
+            ("Online Courses", "education"),
+            ("Travel", "leisure"),
+            ("Digital services", "leisure"),
+            ("Mobile", "bills"),
+            ("Bank fees", "bills"),
+            ("Transfer - TED", "otherExpense"),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(map_category("expense", Some(name), None), expected, "{name}");
+        }
+        assert_eq!(map_category("expense", None, None), "otherExpense");
+        assert_eq!(map_category("income", None, None), "otherIncome");
+        assert_eq!(map_category("income", Some("Entrepreneurial activities"), None), "freelance");
+    }
+
+    #[test]
+    fn deixa_de_fora_pendentes_e_movimentos_internos() {
+        let mut pending = transaction("DEBIT", -10.0, None, None);
+        pending.status = Some("PENDING".into());
+        assert!(convert(&pending).is_none());
+        assert!(convert(&transaction("DEBIT", -900.0, Some("Credit card payment"), None)).is_none());
+        assert!(convert(&transaction("DEBIT", -900.0, Some("Same person transfer - PIX"), None)).is_none());
+        assert!(convert(&transaction("DEBIT", -900.0, Some("Investments"), None)).is_none());
+        assert!(convert(&transaction("DEBIT", 0.001, None, None)).is_none());
+        let mut no_title = transaction("DEBIT", -1.0, None, None);
+        no_title.description = None;
+        assert_eq!(convert(&no_title).unwrap().title, "Transação do banco");
+    }
+
+    #[test]
+    fn le_datas_iso() {
+        assert_eq!(parse_date_ms("1970-01-01T00:00:01Z"), Some(1000));
+        assert_eq!(parse_date_ms("2026-11-20"), Some(1_795_132_800_000));
+        assert_eq!(parse_date_ms("ontem"), None);
+        let now = OffsetDateTime::from_unix_timestamp(1_795_132_800).unwrap();
+        assert_eq!(date_from(now), "2025-11-20");
+    }
+
+    #[test]
+    fn id_do_registro_e_estavel_e_separado_por_usuario() {
+        let ana = Uuid::from_u128(1);
+        let bia = Uuid::from_u128(2);
+        assert_eq!(record_id(ana, "tx"), record_id(ana, "tx"));
+        assert_ne!(record_id(ana, "tx"), record_id(bia, "tx"));
+        assert_ne!(record_id(ana, "tx"), record_id(ana, "tx2"));
+    }
+
+    fn sign(secret: &str, t: i64, body: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{t}.").as_bytes());
+        mac.update(body);
+        format!("t={t},v1={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    #[test]
+    fn confere_assinatura_do_webhook() {
+        let body = br#"{"event":"item/updated","itemId":"x"}"#;
+        let header = sign("whsec_abc", 1000, body);
+        assert!(verify_signature("whsec_abc", Some(&header), body, 1100));
+        assert!(!verify_signature("whsec_outro", Some(&header), body, 1100));
+        assert!(!verify_signature("whsec_abc", Some(&header), b"{}", 1100));
+        assert!(!verify_signature("whsec_abc", Some(&header), body, 1000 + 301));
+        assert!(!verify_signature("whsec_abc", None, body, 1000));
+        assert!(!verify_signature("whsec_abc", Some("t=1000,v1=zz"), body, 1000));
+    }
+}
