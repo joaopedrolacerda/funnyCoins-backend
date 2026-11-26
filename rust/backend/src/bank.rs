@@ -565,7 +565,7 @@ pub fn investment_snapshots(investments: &[Investment], now_ms: i64) -> Vec<Impo
             if let Some(due) = investment.due_date.as_deref().and_then(parse_date_ms) {
                 let day = OffsetDateTime::from_unix_timestamp(due / 1000).map(|d| d.date());
                 if let Ok(day) = day {
-                    name = format!("{name} · vence {:02}/{}", u8::from(day.month()), day.year());
+                    name = format!("{name} · vence {:02}/{:02}/{}", day.day(), u8::from(day.month()), day.year());
                 }
             }
             Imported {
@@ -1189,7 +1189,7 @@ mod tests {
         let snapshots = investment_snapshots(&list, 1000);
         assert_eq!(snapshots.len(), 2);
         let cdb = &snapshots[0].data;
-        assert_eq!(cdb["name"], "CDB - ITAU UNIBANCO S.A. · vence 09/2031");
+        assert_eq!(cdb["name"], "CDB - ITAU UNIBANCO S.A. · vence 09/09/2031");
         assert_eq!((cdb["modality"].as_str(), cdb["amountCents"].as_i64()), (Some("cdb"), Some(152_084)));
         assert_eq!(cdb["date"], parse_date_ms("2026-09-09").unwrap());
         assert_eq!(snapshots[1].data["modality"], "tesouroIPCA");
