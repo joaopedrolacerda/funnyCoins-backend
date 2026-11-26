@@ -175,7 +175,9 @@ impl Pluggy {
 
     /// Cria o token do widget. Com `item_id`, o widget reconecta aquele item em vez de criar outro.
     pub async fn connect_token(&self, client_user_id: &str, item_id: Option<&str>) -> Result<String, PluggyError> {
-        let mut options = json!({ "clientUserId": client_user_id, "avoidDuplicates": true });
+        // Sem `avoidDuplicates`: no MeuPluggy cada conexão escolhe um banco só, e a trava recusava o segundo
+        // banco do mesmo login com ITEM_USER_ALREADY_EXISTS. Duplicados de transação já são evitados na importação.
+        let mut options = json!({ "clientUserId": client_user_id });
         if let Some(url) = &self.config.webhook_url {
             options["webhookUrl"] = Value::String(url.clone());
         }

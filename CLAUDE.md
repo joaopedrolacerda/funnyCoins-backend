@@ -107,6 +107,9 @@ Atrás de um proxy, defina `CLIENT_IP_HEADER` (no Railway, `x-real-ip`). Sem iss
     Sem código, usa o nome em inglês.
   - Conferido com o sandbox real (conector Pluggy Bank, id 2): 51 transações, 47 importadas, as 4 faturas ficaram de fora.
 - Plano grátis: conector MeuPluggy, só para as contas do próprio dono da conta Pluggy, sem uso comercial.
+  Cada conexão MeuPluggy traz um banco só (o usuário escolhe no widget) e não pode ser atualizada pela API
+  (atualiza sozinha a cada 24 h). Por isso o connect token não usa `avoidDuplicates`: com ele, o segundo banco
+  do mesmo login era recusado com ITEM_USER_ALREADY_EXISTS.
   Para abrir a outros usuários é preciso o plano pago.
 
 ## Decisões em aberto

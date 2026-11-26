@@ -270,7 +270,7 @@ async fn connect_token_exige_login_e_leva_o_usuario(db: PgPool) {
     assert_eq!(
         bodies[0],
         json!({ "options": {
-            "clientUserId": user_id, "avoidDuplicates": true, "webhookUrl": "https://api.exemplo/v1/bank/webhook"
+            "clientUserId": user_id, "webhookUrl": "https://api.exemplo/v1/bank/webhook"
         }})
     );
     // A API key é guardada: dois tokens, um só login na Pluggy.
