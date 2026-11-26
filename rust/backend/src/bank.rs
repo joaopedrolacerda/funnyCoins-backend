@@ -75,6 +75,250 @@ fn is_internal_movement(category_id: &str, category: &str) -> bool {
     category.starts_with("same person transfer") || category == "credit card payment" || category == "investments"
 }
 
+/// Pagamento da fatura do cartão que chega sem categoria (visto no Nubank, Itaú e Mercado Pago reais).
+fn is_card_bill_payment(text: &str) -> bool {
+    ["PAGAMENTO DE FATURA", "PAGAMENTO FATURA", "PAGTO FATURA", "PAG FATURA"].iter().any(|key| text.contains(key))
+}
+
+/// Fica de fora: movimento interno pela categoria ou pagamento de fatura pelo texto.
+fn is_skipped(transaction: &Transaction) -> bool {
+    is_internal_movement(
+        transaction.category_id.as_deref().unwrap_or_default(),
+        &lower(transaction.category.as_deref()),
+    ) || is_card_bill_payment(&normalize(transaction.description.as_deref().unwrap_or_default()))
+}
+
+/// Maiúsculas, sem acento, só letras e números separados por um espaço, com espaço nas pontas
+/// (" IFD PIZZARIA PAGANUCCI "). Assim as palavras-chave casam com palavras inteiras.
+pub fn normalize(text: &str) -> String {
+    let plain: String = text
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ã' | 'â' | 'ä' | 'Á' | 'À' | 'Ã' | 'Â' | 'Ä' => 'A',
+            'é' | 'ê' | 'è' | 'ë' | 'É' | 'Ê' | 'È' | 'Ë' => 'E',
+            'í' | 'î' | 'ì' | 'ï' | 'Í' | 'Î' | 'Ì' | 'Ï' => 'I',
+            'ó' | 'ô' | 'õ' | 'ò' | 'ö' | 'Ó' | 'Ô' | 'Õ' | 'Ò' | 'Ö' => 'O',
+            'ú' | 'û' | 'ù' | 'ü' | 'Ú' | 'Û' | 'Ù' | 'Ü' => 'U',
+            'ç' | 'Ç' => 'C',
+            c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase(),
+            _ => ' ',
+        })
+        .collect();
+    format!(" {} ", plain.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Palavras-chave por categoria, para quando a Pluggy não categoriza (o plano grátis manda quase tudo sem).
+/// Termina em `*`: começo de palavra ("SUPERMERC*" casa com "SUPERMERCADO"). Sem `*`: palavra inteira.
+/// A ordem importa: "UBER EATS" é comida antes de "UBER" ser transporte.
+const KEYWORDS: &[(&str, &[&str])] = &[
+    (
+        "food",
+        &[
+            "UBER EATS",
+            "IFD",
+            "IFOOD",
+            "RAPPI",
+            "ZE DELIVERY",
+            "SUPERMERC*",
+            "HIPERMERC*",
+            "MERCADINHO",
+            "MERCEARIA",
+            "ATACAD*",
+            "ATACAREJO",
+            "ASSAI",
+            "CARREFOUR",
+            "PAO DE ACUCAR",
+            "SAMS",
+            "TONIN",
+            "SAVEGNAGO",
+            "HORTIFRUTI",
+            "SACOLAO",
+            "ACOUGUE",
+            "EMPORIO",
+            "PADARIA",
+            "PANIFIC*",
+            "PADOCA",
+            "RESTAUR*",
+            "LANCH*",
+            "PIZZ*",
+            "PASTEL*",
+            "BURGER",
+            "HAMBURG*",
+            "BBQ",
+            "CHURRASC*",
+            "MCDONALD*",
+            "SUBWAY",
+            "HABIB*",
+            "BOBS",
+            "SORVET*",
+            "ACAI",
+            "CAFE",
+            "CAFETERIA",
+            "DOCERIA",
+            "CHOPP*",
+            "CERVEJ*",
+        ],
+    ),
+    (
+        "transport",
+        &[
+            "UBER",
+            "99APP",
+            "99POP",
+            "99 TAXI",
+            "CABIFY",
+            "POSTO",
+            "AUTO POSTO",
+            "GAS STATION",
+            "SHELL",
+            "IPIRANGA",
+            "PETROBRAS",
+            "COMBUST*",
+            "ESTACIONA*",
+            "PEDAGIO",
+            "SEM PARAR",
+            "CONECTCAR",
+            "VELOE",
+            "METRO",
+            "ONIBUS",
+            "BILHETE UNICO",
+            "MECANIC*",
+            "AUTO PECAS",
+            "DETRAN",
+            "IPVA",
+        ],
+    ),
+    (
+        "health",
+        &[
+            "FARMACIA*",
+            "DROGA*",
+            "RAIA",
+            "PACHECO",
+            "PAGUE MENOS",
+            "PANVEL",
+            "HOSPITAL*",
+            "CLINICA*",
+            "LABORAT*",
+            "ODONTO*",
+            "DENTIST*",
+            "ACADEMIA*",
+            "SMART FIT",
+            "SMARTFIT",
+            "BLUEFIT",
+            "IRONBERG",
+            "UNIMED",
+            "SUPLEMENT*",
+        ],
+    ),
+    (
+        "housing",
+        &[
+            "ALUGUEL",
+            "CONDOMIN*",
+            "IPTU",
+            "CPFL",
+            "ENEL",
+            "CEMIG",
+            "COPEL",
+            "SABESP",
+            "SANEAMENTO",
+            "ENERGIA",
+            "LEROY",
+            "TELHANORTE",
+        ],
+    ),
+    ("education", &["ESCOLA", "COLEGIO", "FACULDADE", "UNIVERSIDADE", "CURSO*", "UDEMY", "ALURA", "COURSERA"]),
+    (
+        "leisure",
+        &[
+            "NETFLIX",
+            "SPOTIFY",
+            "DISNEY*",
+            "HBO",
+            "PRIME VIDEO",
+            "AMAZON PRIME",
+            "YOUTUBE",
+            "GLOBOPLAY",
+            "DEEZER",
+            "STEAM*",
+            "PLAYSTATION",
+            "XBOX",
+            "NINTENDO",
+            "CINEMA*",
+            "CINEMARK",
+            "MOVIECOM",
+            "CINEPOLIS",
+            "INGRESSO*",
+            "SYMPLA",
+            "TICKET*",
+            "EVENTIM",
+            "AIRBNB",
+            "HOTE*",
+            "BOOKING",
+            "LATAM",
+            "GOL LINHAS",
+            "AZUL LINHAS",
+            "DECOLAR",
+        ],
+    ),
+    (
+        "bills",
+        &[
+            "VIVO",
+            "CLARO",
+            "TIM",
+            "OI",
+            "INTERNET",
+            "TELEFON*",
+            "TARIFA*",
+            "IOF",
+            "ANUIDADE",
+            "SEGURO*",
+            "JUROS",
+            "FINANCIAMENTO",
+            "HYUNDAI CAPITAL",
+        ],
+    ),
+];
+
+const SALARY_KEYWORDS: &[&str] =
+    &["SALARIO", "PROVENTOS", "FOLHA DE PAGAMENTO", "COOP DE TRABALHO", "COOPERATIVA DE TRABALHO"];
+
+fn matches(text: &str, key: &str) -> bool {
+    match key.strip_suffix('*') {
+        Some(stem) => text.contains(&format!(" {stem}")),
+        None => text.contains(&format!(" {key} ")),
+    }
+}
+
+/// Categoria pelo texto da transação (`text` já passado por `normalize`). `None` quando nada casa.
+pub fn keyword_category(kind: &str, text: &str) -> Option<&'static str> {
+    if kind == "income" {
+        return SALARY_KEYWORDS.iter().any(|key| matches(text, key)).then_some("salary");
+    }
+    KEYWORDS.iter().find(|(_, keys)| keys.iter().any(|key| matches(text, key))).map(|(category, _)| *category)
+}
+
+/// Título sem o separador "|" que alguns bancos usam: "Compra no débito|PANIFICADORA" vira "PANIFICADORA" e
+/// "Transferência enviada pelo Pix|FULANO" vira "Transferência enviada pelo Pix · FULANO".
+pub fn clean_title(description: Option<&str>) -> String {
+    let text = description.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = match text.split_once('|') {
+        Some((before, after)) if !after.trim().is_empty() => {
+            let (before, after) = (before.trim(), after.trim());
+            if before.is_empty() || normalize(before).starts_with(" COMPRA") {
+                after.to_string()
+            } else {
+                format!("{before} · {after}")
+            }
+        }
+        _ => text.replace('|', " ").trim().to_string(),
+    };
+    let title = if title.is_empty() { "Transação do banco".to_string() } else { title };
+    title.chars().take(120).collect()
+}
+
 /// Categoria do funnycoins a partir do código de 8 dígitos da Pluggy. Sem código, tenta pelo nome em inglês.
 pub fn map_category(kind: &str, category: Option<&str>, category_id: Option<&str>) -> &'static str {
     let id = category_id.unwrap_or_default();
@@ -152,9 +396,7 @@ impl Flow {
         if account_kind != "CREDIT" {
             return Self::ByType;
         }
-        let relevant = transactions.iter().filter(|t| {
-            !is_internal_movement(t.category_id.as_deref().unwrap_or_default(), &lower(t.category.as_deref()))
-        });
+        let relevant = transactions.iter().filter(|t| !is_skipped(t));
         let (negative, positive) =
             relevant.fold((0, 0), |(n, p), t| if t.amount < 0.0 { (n + 1, p) } else { (n, p + 1) });
         Self::Card { expense_is_negative: negative >= positive }
@@ -174,10 +416,7 @@ pub fn convert(transaction: &Transaction, flow: Flow) -> Option<ImportedEntry> {
         // A Pluggy mantém o id quando ela é lançada: entra na próxima importação.
         return None;
     }
-    if is_internal_movement(
-        transaction.category_id.as_deref().unwrap_or_default(),
-        &lower(transaction.category.as_deref()),
-    ) {
+    if is_skipped(transaction) {
         return None;
     }
     let amount_cents = (transaction.amount.abs() * 100.0).round() as i64;
@@ -186,21 +425,17 @@ pub fn convert(transaction: &Transaction, flow: Flow) -> Option<ImportedEntry> {
     }
     let date = parse_date_ms(&transaction.date)?;
     let kind = if flow.is_expense(transaction) { "expense" } else { "income" };
-    let title = transaction
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .unwrap_or("Transação do banco")
-        .chars()
-        .take(120)
-        .collect();
+    let mut category = map_category(kind, transaction.category.as_deref(), transaction.category_id.as_deref());
+    if category == "otherExpense" || category == "otherIncome" {
+        let text = normalize(transaction.description.as_deref().unwrap_or_default());
+        category = keyword_category(kind, &text).unwrap_or(category);
+    }
     Some(ImportedEntry {
-        title,
+        title: clean_title(transaction.description.as_deref()),
         amount_cents,
         date,
         kind: kind.into(),
-        category: map_category(kind, transaction.category.as_deref(), transaction.category_id.as_deref()).into(),
+        category: category.into(),
         source: "pluggy".into(),
         external_id: transaction.id.clone(),
     })
@@ -266,6 +501,8 @@ fn now_ms() -> i64 {
 pub struct ImportSummary {
     pub created: usize,
     pub updated: usize,
+    /// Lançamentos importados antes que uma regra nova passou a deixar de fora (ex.: pagamento de fatura).
+    pub removed: usize,
 }
 
 fn pluggy_error(error: PluggyError) -> ApiError {
@@ -292,10 +529,17 @@ pub async fn import_item(
     let accounts: Vec<Account> = pluggy.accounts(item_id).await.map_err(pluggy_error)?;
     let since = date_from(OffsetDateTime::now_utc());
     let mut entries = Vec::new();
+    let mut skipped = Vec::new();
     for account in &accounts {
         let transactions = pluggy.transactions(&account.id, &since).await.map_err(pluggy_error)?;
         let flow = Flow::for_account(&account.kind, &transactions);
-        entries.extend(transactions.iter().filter_map(|transaction| convert(transaction, flow)));
+        for transaction in &transactions {
+            match convert(transaction, flow) {
+                Some(entry) => entries.push(entry),
+                None if is_skipped(transaction) => skipped.push(transaction.id.clone()),
+                None => {}
+            }
+        }
     }
 
     let mut summary = ImportSummary::default();
@@ -361,6 +605,27 @@ pub async fn import_item(
         .bind(DbJson(&data))
         .execute(&mut *tx)
         .await?;
+    }
+
+    // Já importado e agora deixado de fora: apaga (marcando deletedAt) se o usuário não mexeu no lançamento.
+    for external_id in skipped {
+        let removed = sqlx::query(
+            "UPDATE records r SET deleted_at = $3, updated_at = GREATEST(r.updated_at + 1, $3), seq = $4
+             FROM bank_transactions b
+             WHERE b.user_id = $1 AND b.external_id = $2 AND r.user_id = b.user_id AND r.id = b.record_id
+               AND r.deleted_at IS NULL AND r.data = b.imported",
+        )
+        .bind(user_id)
+        .bind(&external_id)
+        .bind(updated_at)
+        .bind(seq + 1)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 1 {
+            seq += 1;
+            summary.removed += 1;
+        }
     }
 
     sqlx::query("UPDATE users SET last_seq = $2 WHERE id = $1").bind(user_id).bind(seq).execute(&mut *tx).await?;
@@ -706,6 +971,67 @@ mod tests {
         assert_eq!(map_category("expense", None, None), "otherExpense");
         assert_eq!(map_category("income", None, None), "otherIncome");
         assert_eq!(map_category("income", Some("Entrepreneurial activities"), None), "freelance");
+    }
+
+    #[test]
+    fn categoriza_pelo_texto_quando_a_pluggy_nao_categoriza() {
+        // Textos reais (MeuPluggy, Nubank/Itaú/Mercado Pago) que vieram sem categoria.
+        let cases = [
+            ("Compra no débito|IFD*PIZZARIA PAGANUCCI", "food"),
+            ("Compra no débito|LUIZ TONIN FRANCA 09", "food"),
+            ("Compra no débito|SAVEGNAGO LOJA 11 FRAN", "food"),
+            ("Compra no débito|SAMS FRANCA", "food"),
+            ("BURGER KING", "food"),
+            ("UBER EATS", "food"),
+            ("UBER *TRIP", "transport"),
+            ("GAS STATION MARIO ROBE", "transport"),
+            ("DROGARIA SAO PAULO SA", "health"),
+            ("IRONBERG SP", "health"),
+            ("MOVIECOM FRANCA SHOPPI", "leisure"),
+            ("VELOX TICKETS", "leisure"),
+            ("Pagamento de conta BANCO HYUNDAI CAPITAL BRASIL S A", "bills"),
+            ("CONDOMINIO EDIFICIO SOLAR", "housing"),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(keyword_category("expense", &normalize(text)), Some(expected), "{text}");
+        }
+        // Não casa no meio de palavra nem com nome de pessoa.
+        for text in ["MERCADOLIVRE", "MARLENE ROSE DE LACERDA OLIVEIRA", "TIMOTEO", "OITO", "PETZ FRANCA"] {
+            assert_eq!(keyword_category("expense", &normalize(text)), None, "{text}");
+        }
+        let salary = "NOVA COOP DE TRABALHO DOS PROF EM TECN E GESTAO";
+        assert_eq!(keyword_category("income", &normalize(salary)), Some("salary"));
+        assert_eq!(keyword_category("income", &normalize("Salário GLOBO COMUNICAÇÃO")), Some("salary"));
+        assert_eq!(keyword_category("income", &normalize("Transferência Recebida|FULANO")), None);
+
+        // Na conversão: sem categoria da Pluggy, vale o texto; com categoria, vale a da Pluggy.
+        let mut ifood = transaction("DEBIT", -40.0, None, None);
+        ifood.description = Some("Compra no débito|IFD*IFOOD CLUB".into());
+        assert_eq!(bank(&ifood).unwrap().category, "food");
+        ifood.category_id = Some("18020000".into());
+        assert_eq!(bank(&ifood).unwrap().category, "health");
+    }
+
+    #[test]
+    fn pagamento_de_fatura_sem_categoria_fica_de_fora() {
+        for text in ["Pagamento de fatura", "Pagamento de fatura cartão de crédito", "PAGTO FATURA CARTAO VISA"] {
+            let mut payment = transaction("DEBIT", -900.0, None, None);
+            payment.description = Some(text.into());
+            assert!(bank(&payment).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn limpa_o_titulo() {
+        assert_eq!(clean_title(Some("Compra no débito|PANIFICADORA STATION")), "PANIFICADORA STATION");
+        assert_eq!(
+            clean_title(Some("Transferência enviada pelo Pix|FULANO DE TAL")),
+            "Transferência enviada pelo Pix · FULANO DE TAL"
+        );
+        assert_eq!(clean_title(Some("  LUIZ TONIN   FRANCA 09 ")), "LUIZ TONIN FRANCA 09");
+        assert_eq!(clean_title(Some("Rendimentos|")), "Rendimentos");
+        assert_eq!(clean_title(Some("|")), "Transação do banco");
+        assert_eq!(clean_title(None), "Transação do banco");
     }
 
     #[test]

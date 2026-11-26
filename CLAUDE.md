@@ -105,6 +105,10 @@ Atrás de um proxy, defina `CLIENT_IP_HEADER` (no Railway, `x-real-ip`). Sem iss
     das transações do cartão, e o sinal oposto é estorno (`Flow::for_account`).
   - Categoria pelo código de 8 dígitos da Pluggy (`map_category`; códigos conferidos em `GET /categories` em 26/11/2026).
     Sem código, usa o nome em inglês.
+  - Sem categoria da Pluggy (o plano grátis manda quase tudo sem), a categoria sai do texto (`KEYWORDS` em `bank.rs`).
+  - Pagamento de fatura também fica de fora pelo texto. Se uma regra nova passa a deixar de fora algo já importado,
+    a reimportação apaga o lançamento (`removed`), a não ser que o usuário tenha mexido nele.
+  - Título sem o "|" que alguns bancos usam ("Compra no débito|PADARIA" vira "PADARIA").
   - Conferido com o sandbox real (conector Pluggy Bank, id 2): 51 transações, 47 importadas, as 4 faturas ficaram de fora.
 - Plano grátis: conector MeuPluggy, só para as contas do próprio dono da conta Pluggy, sem uso comercial.
   Cada conexão MeuPluggy traz um banco só (o usuário escolhe no widget) e não pode ser atualizada pela API

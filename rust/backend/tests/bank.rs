@@ -293,7 +293,7 @@ async fn conectar_importa_as_transacoes_como_lancamentos(db: PgPool) {
 
     let (status, body) = connect(&app, &fake, &token, &user_id, "item-1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["imported"], json!({ "created": 4, "updated": 0 }));
+    assert_eq!(body["imported"], json!({ "created": 4, "updated": 0, "removed": 0 }));
     assert_eq!(body["item"]["itemId"], "item-1");
     assert_eq!(body["item"]["connectorName"], "Pluggy Bank");
     assert_eq!(body["item"]["institution"], "Banco Teste");
@@ -367,7 +367,7 @@ async fn importar_de_novo_nao_duplica_e_respeita_o_que_o_usuario_mudou(db: PgPoo
 
     let (status, body) = call(&app, "POST", "/v1/bank/items/item-1/refresh", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["imported"], json!({ "created": 0, "updated": 0 }));
+    assert_eq!(body["imported"], json!({ "created": 0, "updated": 0, "removed": 0 }));
     assert_eq!(entries(&app, &token).await.len(), 4);
 
     // O usuário muda a categoria do mercado e apaga o Uber.
@@ -392,7 +392,7 @@ async fn importar_de_novo_nao_duplica_e_respeita_o_que_o_usuario_mudou(db: PgPoo
     }
     let (_, body) = call(&app, "POST", "/v1/bank/items/item-1/refresh", Some(&token), None).await;
     // Só o salário estava intacto: é o único atualizado. O pagamento da fatura continua de fora.
-    assert_eq!(body["imported"], json!({ "created": 0, "updated": 1 }));
+    assert_eq!(body["imported"], json!({ "created": 0, "updated": 1, "removed": 0 }));
     let list = entries(&app, &token).await;
     assert_eq!(titles(&list), ["SALARIO EMPRESA (2)", "SUPERMERCADO", "NETFLIX.COM"]);
     let mercado = list.iter().find(|r| r["data"]["title"] == "SUPERMERCADO").unwrap();
@@ -508,4 +508,34 @@ async fn falha_na_pluggy_vira_502(db: PgPool) {
     let (status, body) = call(&app, "POST", "/v1/bank/connect-token", Some(&token), None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(body["error"], "o serviço do banco não respondeu: tente de novo em instantes");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn regra_nova_que_deixa_de_fora_apaga_o_que_ja_tinha_entrado(db: PgPool) {
+    let (fake, url) = start_fake().await;
+    sandbox_transactions(&fake, "item-1");
+    let app = app(state(db, Some(&url), None), &[], None);
+    let (token, user_id) = login(&app, "ana").await;
+    connect(&app, &fake, &token, &user_id, "item-1").await;
+    assert_eq!(titles(&entries(&app, &token).await).len(), 4);
+
+    // Na Pluggy, o mercado passa a ser transferência entre contas do mesmo titular, e o salário também.
+    {
+        let mut map = fake.transactions.lock().unwrap();
+        for record in map.get_mut("item-1-conta").unwrap() {
+            if record["id"] == "t-mercado" || record["id"] == "t-salario" {
+                record["category"] = json!("Same person transfer - PIX");
+            }
+        }
+    }
+    // O usuário tinha editado o salário: esse fica.
+    let list = entries(&app, &token).await;
+    let mut salario = list.iter().find(|r| r["data"]["title"] == "SALARIO EMPRESA").unwrap().clone();
+    salario["data"]["title"] = json!("Salário de novembro");
+    salario["updatedAt"] = json!(salario["updatedAt"].as_i64().unwrap() + 10);
+    call(&app, "POST", "/v1/sync", Some(&token), Some(json!({ "cursor": null, "changes": [salario] }))).await;
+
+    let (_, body) = call(&app, "POST", "/v1/bank/items/item-1/refresh", Some(&token), None).await;
+    assert_eq!(body["imported"], json!({ "created": 0, "updated": 0, "removed": 1 }));
+    assert_eq!(titles(&entries(&app, &token).await), ["Salário de novembro", "NETFLIX.COM", "UBER TRIP"]);
 }
