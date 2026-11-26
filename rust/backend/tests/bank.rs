@@ -575,6 +575,10 @@ async fn cofrinho_de_emergencia_e_investimentos_entram_pelo_saldo(db: PgPool) {
                 "balance": 1520.84, "dueDate": "2031-09-09T00:00:00.000Z", "status": "ACTIVE" }),
         json!({ "id": "cdb-2", "name": "CDB - BANCO TESTE", "type": "FIXED_INCOME", "subtype": "CDB",
                 "balance": 7104.72, "status": "ACTIVE" }),
+        // Cofrinho com liquidez diária: entra como reserva.
+        json!({ "id": "cofre", "name": "CDB - BANCO TESTE", "type": "FIXED_INCOME", "subtype": "CDB",
+                "balance": 300.0, "purchaseDate": "2026-10-08T03:00:00.000Z",
+                "gracePeriodDate": "2026-10-08T03:00:00.000Z", "status": "ACTIVE" }),
     ];
     // Guardar no cofrinho não é gasto.
     fake.transactions.lock().unwrap().get_mut("item-1-conta").unwrap().push(tx(
@@ -588,16 +592,17 @@ async fn cofrinho_de_emergencia_e_investimentos_entram_pelo_saldo(db: PgPool) {
     let app = app(state(db, Some(&url), None), &[], None);
     let (token, user_id) = login(&app, "ana").await;
     let (_, body) = connect(&app, &fake, &token, &user_id, "item-1").await;
-    // 4 lançamentos + 1 reserva (só o cofrinho de emergência) + 2 investimentos.
-    assert_eq!(body["imported"], json!({ "created": 7, "updated": 0, "removed": 0 }));
+    // 4 lançamentos + 1 reserva (só o cofrinho de emergência) + 1 cofrinho com liquidez diária + 2 investimentos.
+    assert_eq!(body["imported"], json!({ "created": 8, "updated": 0, "removed": 0 }));
 
     let list = entries(&app, &token).await;
     assert_eq!(by_kind(&list, "cashEntry").len(), 4);
     let reserve = by_kind(&list, "reserveMovement");
-    assert_eq!(reserve.len(), 1);
-    assert_eq!(reserve[0]["data"]["amountCents"], 665_058);
-    assert_eq!(reserve[0]["data"]["note"], "Emergências (Banco Teste)");
-    let date = reserve[0]["data"]["date"].clone();
+    assert_eq!(reserve.len(), 2);
+    let emergencia = reserve.iter().find(|r| r["data"]["note"] == "Emergências (Banco Teste)").unwrap();
+    assert_eq!(emergencia["data"]["amountCents"], 665_058);
+    let date = emergencia["data"]["date"].clone();
+    assert!(reserve.iter().any(|r| r["data"]["amountCents"] == 30_000));
     let investments = by_kind(&list, "investment");
     assert_eq!(investments.len(), 2);
     assert_eq!(investments[0]["data"]["modality"], "cdb");
@@ -609,7 +614,8 @@ async fn cofrinho_de_emergencia_e_investimentos_entram_pelo_saldo(db: PgPool) {
     assert_eq!(body["imported"], json!({ "created": 0, "updated": 1, "removed": 1 }));
     let list = entries(&app, &token).await;
     let reserve = by_kind(&list, "reserveMovement");
-    assert_eq!(reserve[0]["data"]["amountCents"], 700_000);
-    assert_eq!(reserve[0]["data"]["date"], date, "a data da reserva não muda");
+    let emergencia = reserve.iter().find(|r| r["data"]["note"] == "Emergências (Banco Teste)").unwrap();
+    assert_eq!(emergencia["data"]["amountCents"], 700_000);
+    assert_eq!(emergencia["data"]["date"], date, "a data da reserva não muda");
     assert_eq!(by_kind(&list, "investment").len(), 1);
 }

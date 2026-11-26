@@ -557,21 +557,51 @@ pub fn modality(investment: &Investment) -> &'static str {
     }
 }
 
-/// Investimentos viram `investment`, que no funnycoins é um aporte: valor aplicado (`amountOriginal`) na data da
-/// aplicação (`purchaseDate`). Sem esses dados, usa o saldo e a data da primeira importação.
+/// Renda fixa com liquidez diária (a carência acaba no dia da aplicação). É o caso dos cofrinhos do Itaú, que a
+/// Pluggy manda como CDB ("APLICACAO COFRINHOS" nas transações).
+pub fn is_daily_liquidity(investment: &Investment) -> bool {
+    let applied = investment.purchase_date.as_deref().or(investment.issue_date.as_deref()).and_then(parse_date_ms);
+    let grace = investment.grace_period_date.as_deref().and_then(parse_date_ms);
+    investment.kind.as_deref() == Some("FIXED_INCOME") && matches!((applied, grace), (Some(a), Some(g)) if g <= a)
+}
+
+fn due_suffix(investment: &Investment) -> String {
+    investment
+        .due_date
+        .as_deref()
+        .and_then(parse_date_ms)
+        .and_then(|due| OffsetDateTime::from_unix_timestamp(due / 1000).ok())
+        .map(|d| format!(" · vence {:02}/{:02}/{}", d.day(), u8::from(d.month()), d.year()))
+        .unwrap_or_default()
+}
+
+/// Investimentos ativos e com saldo. Os de liquidez diária viram reserva (`reserveMovement` com o saldo de hoje,
+/// como os cofrinhos). Os outros viram `investment`, que no funnycoins é um aporte: valor aplicado
+/// (`amountOriginal`) na data da aplicação (`purchaseDate`); sem esses dados, saldo e data da primeira importação.
 /// Resgatados ou zerados ficam de fora (e, se já tinham entrado, são apagados).
-pub fn investment_snapshots(investments: &[Investment], now_ms: i64) -> Vec<Imported> {
+pub fn investment_snapshots(investments: &[Investment], bank: &str, now_ms: i64) -> Vec<Imported> {
     investments
         .iter()
         .filter(|investment| investment.status.as_deref() != Some("TOTAL_WITHDRAWAL"))
         .filter(|investment| investment.balance.is_some_and(|balance| balance > 0.0))
         .map(|investment| {
-            let mut name = investment.name.as_deref().unwrap_or("Investimento").trim().to_string();
-            if let Some(due) = investment.due_date.as_deref().and_then(parse_date_ms) {
-                let day = OffsetDateTime::from_unix_timestamp(due / 1000).map(|d| d.date());
-                if let Ok(day) = day {
-                    name = format!("{name} · vence {:02}/{:02}/{}", day.day(), u8::from(day.month()), day.year());
-                }
+            let name =
+                format!("{}{}", investment.name.as_deref().unwrap_or("Investimento").trim(), due_suffix(investment));
+            if is_daily_liquidity(investment) {
+                let external_id = format!("reserve:investment:{}", investment.id);
+                return Imported {
+                    kind: "reserveMovement",
+                    data: json!({
+                        "amountCents": cents(investment.balance.unwrap_or_default()),
+                        "date": now_ms,
+                        "note": format!("Cofrinho {bank}: {name}"),
+                        "source": "pluggy",
+                        "externalId": external_id,
+                    }),
+                    external_id,
+                    snapshot: true,
+                    keep_first_date: true,
+                };
             }
             let applied =
                 investment.purchase_date.as_deref().or(investment.issue_date.as_deref()).and_then(parse_date_ms);
@@ -662,7 +692,7 @@ pub async fn import_item(
     records.extend(reserve_snapshots(&accounts, &bank, updated_at));
     // Sem o produto de investimentos (ou com erro nele), segue só com o resto.
     match pluggy.investments(item_id).await {
-        Ok(investments) => records.extend(investment_snapshots(&investments, updated_at)),
+        Ok(investments) => records.extend(investment_snapshots(&investments, &bank, updated_at)),
         Err(error) => tracing::warn!("investimentos do item {item_id} ficaram de fora: {error}"),
     }
     let snapshot_ids: Vec<String> =
@@ -1198,7 +1228,7 @@ mod tests {
             { "id": "i4", "name": "Fundo", "type": "MUTUAL_FUND", "balance": 5.0, "status": "TOTAL_WITHDRAWAL" },
         ]))
         .unwrap();
-        let snapshots = investment_snapshots(&list, 1000);
+        let snapshots = investment_snapshots(&list, "Itau", 1000);
         assert_eq!(snapshots.len(), 2);
         let cdb = &snapshots[0].data;
         assert_eq!(cdb["name"], "CDB - ITAU UNIBANCO S.A. · vence 09/09/2031");
@@ -1212,6 +1242,29 @@ mod tests {
             (Some(1000), Some(1000))
         );
         assert!(snapshots[1].keep_first_date);
+    }
+
+    #[test]
+    fn renda_fixa_com_liquidez_diaria_vira_reserva() {
+        // Cofrinho do Itaú real: CDB com a carência acabando no dia da aplicação.
+        let list: Vec<Investment> = serde_json::from_value(json!([
+            { "id": "c1", "name": "CDB - ITAU UNIBANCO S.A.", "type": "FIXED_INCOME", "subtype": "CDB",
+              "balance": 7104.72, "amountOriginal": 7015.66, "purchaseDate": "2026-10-08T03:00:00.000Z",
+              "gracePeriodDate": "2026-10-08T03:00:00.000Z", "dueDate": "2031-09-12T03:00:00.000Z", "status": "ACTIVE" },
+            { "id": "c2", "name": "CDB com carência", "type": "FIXED_INCOME", "subtype": "CDB", "balance": 100.0,
+              "purchaseDate": "2026-10-08T03:00:00.000Z", "gracePeriodDate": "2027-10-08T03:00:00.000Z" },
+            { "id": "c3", "name": "Fundo", "type": "MUTUAL_FUND", "balance": 100.0,
+              "purchaseDate": "2026-10-08T03:00:00.000Z", "gracePeriodDate": "2026-10-08T03:00:00.000Z" },
+        ]))
+        .unwrap();
+        let snapshots = investment_snapshots(&list, "Itau", 1000);
+        let kinds: Vec<&str> = snapshots.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, ["reserveMovement", "investment", "investment"]);
+        let reserve = &snapshots[0];
+        assert_eq!(reserve.external_id, "reserve:investment:c1");
+        assert_eq!(reserve.data["amountCents"], 710_472, "reserva vale o saldo de hoje");
+        assert_eq!(reserve.data["note"], "Cofrinho Itau: CDB - ITAU UNIBANCO S.A. · vence 12/09/2031");
+        assert!(reserve.keep_first_date);
     }
 
     #[test]

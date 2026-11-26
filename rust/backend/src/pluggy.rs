@@ -136,6 +136,9 @@ pub struct Investment {
     pub purchase_date: Option<String>,
     #[serde(default)]
     pub issue_date: Option<String>,
+    /// Fim da carência. No dia da aplicação (ou antes) quer dizer liquidez diária.
+    #[serde(default)]
+    pub grace_period_date: Option<String>,
     /// Valor aplicado.
     #[serde(default)]
     pub amount_original: Option<f64>,

@@ -113,6 +113,8 @@ Atrás de um proxy, defina `CLIENT_IP_HEADER` (no Railway, `x-real-ip`). Sem iss
       com o saldo de hoje; "Dinheiro reservado/retirado" deixa de ser gasto/ganho;
     - `GET /investments` vira `investment` (CDB → `cdb`, LCI/LCA → `lciLca` etc.). No funnycoins investimento é aporte:
       valor aplicado (`amountOriginal`) na data da aplicação (`purchaseDate`). O `date` da Pluggy é o dia do saldo.
+    - Renda fixa com liquidez diária (carência acaba no dia da aplicação) também vira reserva pelo saldo: são os
+      cofrinhos do Itaú, que a Pluggy manda como CDB ("APLICACAO COFRINHOS" nas transações).
     - Atualizam a cada importação, mantendo a data da primeira. Resgatado ou sumido da Pluggy é apagado.
     - As caixinhas do Nubank não vêm pelo MeuPluggy (lista vazia).
   - Título sem o "|" que alguns bancos usam ("Compra no débito|PADARIA" vira "PADARIA").
