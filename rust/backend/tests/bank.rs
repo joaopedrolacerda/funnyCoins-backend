@@ -95,8 +95,8 @@ async fn fake_accounts(headers: HeaderMap, Query(query): Query<HashMap<String, S
     Ok(axum::Json(json!({
         "page": 1, "total": 2, "totalPages": 1,
         "results": [
-            { "id": format!("{item}-conta"), "type": "BANK", "subtype": "CHECKING_ACCOUNT", "name": "Conta corrente", "balance": 100.0 },
-            { "id": format!("{item}-cartao"), "type": "CREDIT", "subtype": "CREDIT_CARD", "name": "Cartão", "balance": 50.0 },
+            { "id": format!("{item}-conta"), "type": "BANK", "subtype": "CHECKING_ACCOUNT", "name": "Banco Teste", "balance": 100.0 },
+            { "id": format!("{item}-cartao"), "type": "CREDIT", "subtype": "CREDIT_CARD", "name": "Banco Teste", "balance": 50.0 },
         ]
     })))
 }
@@ -289,6 +289,7 @@ async fn conectar_importa_as_transacoes_como_lancamentos(db: PgPool) {
     assert_eq!(body["imported"], json!({ "created": 4, "updated": 0 }));
     assert_eq!(body["item"]["itemId"], "item-1");
     assert_eq!(body["item"]["connectorName"], "Pluggy Bank");
+    assert_eq!(body["item"]["institution"], "Banco Teste");
     assert!(body["item"]["lastSyncedAt"].as_i64().unwrap() > 0);
 
     // Fatura paga e transação pendente ficam de fora. A paginação trouxe as 5 da conta corrente.

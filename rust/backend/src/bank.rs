@@ -219,6 +219,17 @@ fn date_from(now: OffsetDateTime) -> String {
     format!("{:04}-{:02}-{:02}", day.year(), u8::from(day.month()), day.day())
 }
 
+/// Nome do banco a partir das contas: os nomes diferentes, na ordem em que vieram.
+pub fn institution_name(accounts: &[Account]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in accounts.iter().filter_map(|account| account.name.as_deref()).map(str::trim) {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
 pub fn record_id(user_id: Uuid, external_id: &str) -> Uuid {
     Uuid::new_v5(&IMPORT_NAMESPACE, format!("pluggy:{user_id}:{external_id}").as_bytes())
 }
@@ -335,13 +346,14 @@ pub async fn import_item(
 
     sqlx::query("UPDATE users SET last_seq = $2 WHERE id = $1").bind(user_id).bind(seq).execute(&mut *tx).await?;
     sqlx::query(
-        "UPDATE bank_items SET status = $3, connector_name = $4, last_synced_at = now()
+        "UPDATE bank_items SET status = $3, connector_name = $4, institution = $5, last_synced_at = now()
          WHERE item_id = $1 AND user_id = $2",
     )
     .bind(item_id)
     .bind(user_id)
     .bind(item.status.as_deref().unwrap_or("UPDATED"))
     .bind(item.connector_name())
+    .bind(institution_name(&accounts))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -395,6 +407,8 @@ pub struct RegisterItemRequest {
 pub struct BankItem {
     item_id: String,
     connector_name: String,
+    /// Banco de verdade (nome das contas), como "Mercado Pago". `null` antes da primeira importação.
+    institution: Option<String>,
     status: String,
     /// Milissegundos. `null` antes da primeira importação.
     last_synced_at: Option<i64>,
@@ -403,7 +417,7 @@ pub struct BankItem {
 /// Colunas de `BankItem`. Macro para poder montar a consulta com `concat!`, sem SQL dinâmico.
 macro_rules! item_columns {
     () => {
-        "item_id, connector_name, status, (EXTRACT(EPOCH FROM last_synced_at) * 1000)::BIGINT AS last_synced_at"
+        "item_id, connector_name, institution, status, (EXTRACT(EPOCH FROM last_synced_at) * 1000)::BIGINT AS last_synced_at"
     };
 }
 
@@ -723,6 +737,16 @@ mod tests {
         assert_eq!(parse_date_ms("ontem"), None);
         let now = OffsetDateTime::from_unix_timestamp(1_795_132_800).unwrap();
         assert_eq!(date_from(now), "2025-11-20");
+    }
+
+    #[test]
+    fn nome_do_banco_vem_das_contas() {
+        let account =
+            |name: Option<&str>| Account { id: "a".into(), kind: "BANK".into(), name: name.map(String::from) };
+        let accounts = [account(Some("Mercado Pago")), account(Some(" Mercado Pago ")), account(None)];
+        assert_eq!(institution_name(&accounts), Some("Mercado Pago".into()));
+        assert_eq!(institution_name(&[account(Some("Nubank")), account(Some("Inter"))]), Some("Nubank, Inter".into()));
+        assert_eq!(institution_name(&[account(Some(""))]), None);
     }
 
     #[test]
