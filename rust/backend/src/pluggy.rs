@@ -86,6 +86,56 @@ pub struct Account {
     pub kind: String,
     #[serde(default)]
     pub name: Option<String>,
+    /// Só em conta corrente. Traz os cofrinhos/reservas (`reservedBalances`), como o "Emergências" do Mercado Pago.
+    #[serde(default)]
+    pub bank_data: Option<BankData>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankData {
+    #[serde(default)]
+    pub reserved_balances: Option<Vec<ReservedBalance>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReservedBalance {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub identification: String,
+    #[serde(default)]
+    pub available_amounts: Vec<ReservedAmount>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReservedAmount {
+    pub amount: f64,
+}
+
+/// Investimento (`GET /investments`), como os CDBs do Itaú.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Investment {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `FIXED_INCOME`, `MUTUAL_FUND`, `SECURITY`, `EQUITY`, `ETF`, `COE`...
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    /// `CDB`, `LCI`, `LCA`, `TREASURY`, `STOCK`, `REAL_ESTATE_FUND`...
+    #[serde(default)]
+    pub subtype: Option<String>,
+    #[serde(default)]
+    pub balance: Option<f64>,
+    /// Data da aplicação, quando o banco informa.
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    /// `ACTIVE`, `PENDING` ou `TOTAL_WITHDRAWAL`.
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 /// Transação como a Pluggy devolve. Só os campos que usamos.
@@ -212,6 +262,11 @@ impl Pluggy {
     pub async fn accounts(&self, item_id: &str) -> Result<Vec<Account>, PluggyError> {
         let request = self.http.get(self.url("/accounts")).query(&[("itemId", item_id), ("pageSize", "500")]);
         Ok(self.send(request, "/accounts").await?.json::<Page<Account>>().await?.results)
+    }
+
+    pub async fn investments(&self, item_id: &str) -> Result<Vec<Investment>, PluggyError> {
+        let request = self.http.get(self.url("/investments")).query(&[("itemId", item_id), ("pageSize", "500")]);
+        Ok(self.send(request, "/investments").await?.json::<Page<Investment>>().await?.results)
     }
 
     /// Todas as transações da conta desde `date_from` (`AAAA-MM-DD`), seguindo o cursor de `/v2/transactions`.

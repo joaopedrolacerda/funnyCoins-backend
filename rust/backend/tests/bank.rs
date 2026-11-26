@@ -38,6 +38,9 @@ struct Fake {
     /// account id -> transações
     transactions: Mutex<HashMap<String, Vec<Value>>>,
     transaction_requests: Mutex<Vec<HashMap<String, String>>>,
+    /// Saldo do cofrinho "Emergências" na conta corrente. `None`: conta sem cofrinho.
+    reserve: Mutex<Option<f64>>,
+    investments: Mutex<Vec<Value>>,
 }
 
 type Shared = Arc<Fake>;
@@ -89,16 +92,33 @@ async fn fake_delete_item(State(fake): State<Shared>, headers: HeaderMap, Path(i
     Ok(axum::Json(json!({ "id": id })))
 }
 
-async fn fake_accounts(headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Reply {
+async fn fake_accounts(
+    State(fake): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
     authorized(&headers)?;
     let item = query.get("itemId").cloned().unwrap_or_default();
+    let reserves = match *fake.reserve.lock().unwrap() {
+        Some(amount) => json!([
+            { "name": "Cofrinho da virada", "identification": "r-virada", "availableAmounts": [{ "amount": 50.0 }] },
+            { "name": "Emergências", "identification": "r-emerg", "availableAmounts": [{ "amount": amount }] },
+        ]),
+        None => Value::Null,
+    };
     Ok(axum::Json(json!({
         "page": 1, "total": 2, "totalPages": 1,
         "results": [
-            { "id": format!("{item}-conta"), "type": "BANK", "subtype": "CHECKING_ACCOUNT", "name": "Banco Teste", "balance": 100.0 },
+            { "id": format!("{item}-conta"), "type": "BANK", "subtype": "CHECKING_ACCOUNT", "name": "Banco Teste",
+              "balance": 100.0, "bankData": { "reservedBalances": reserves } },
             { "id": format!("{item}-cartao"), "type": "CREDIT", "subtype": "CREDIT_CARD", "name": "Banco Teste", "balance": 50.0 },
         ]
     })))
+}
+
+async fn fake_investments(State(fake): State<Shared>, headers: HeaderMap) -> Reply {
+    authorized(&headers)?;
+    Ok(axum::Json(json!({ "page": 1, "total": 0, "totalPages": 1, "results": *fake.investments.lock().unwrap() })))
 }
 
 /// Duas transações por página, com cursor `after` igual à posição, como o `/v2/transactions`.
@@ -131,6 +151,7 @@ async fn start_fake() -> (Shared, String) {
         .route("/connect_token", post(fake_connect_token))
         .route("/items/{id}", get(fake_item).delete(fake_delete_item))
         .route("/accounts", get(fake_accounts))
+        .route("/investments", get(fake_investments))
         .route("/v2/transactions", get(fake_transactions))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -538,4 +559,57 @@ async fn regra_nova_que_deixa_de_fora_apaga_o_que_ja_tinha_entrado(db: PgPool) {
     let (_, body) = call(&app, "POST", "/v1/bank/items/item-1/refresh", Some(&token), None).await;
     assert_eq!(body["imported"], json!({ "created": 0, "updated": 0, "removed": 1 }));
     assert_eq!(titles(&entries(&app, &token).await), ["Salário de novembro", "NETFLIX.COM", "UBER TRIP"]);
+}
+
+fn by_kind<'a>(list: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    list.iter().filter(|r| r["kind"] == kind && r["deletedAt"].is_null()).collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn cofrinho_de_emergencia_e_investimentos_entram_pelo_saldo(db: PgPool) {
+    let (fake, url) = start_fake().await;
+    sandbox_transactions(&fake, "item-1");
+    *fake.reserve.lock().unwrap() = Some(6650.58);
+    *fake.investments.lock().unwrap() = vec![
+        json!({ "id": "cdb-1", "name": "CDB - BANCO TESTE", "type": "FIXED_INCOME", "subtype": "CDB",
+                "balance": 1520.84, "dueDate": "2031-09-09T00:00:00.000Z", "status": "ACTIVE" }),
+        json!({ "id": "cdb-2", "name": "CDB - BANCO TESTE", "type": "FIXED_INCOME", "subtype": "CDB",
+                "balance": 7104.72, "status": "ACTIVE" }),
+    ];
+    // Guardar no cofrinho não é gasto.
+    fake.transactions.lock().unwrap().get_mut("item-1-conta").unwrap().push(tx(
+        "t-guardou",
+        "2026-11-20T12:00:00.000Z",
+        "Dinheiro reservado Emergências",
+        -500.0,
+        "DEBIT",
+        None,
+    ));
+    let app = app(state(db, Some(&url), None), &[], None);
+    let (token, user_id) = login(&app, "ana").await;
+    let (_, body) = connect(&app, &fake, &token, &user_id, "item-1").await;
+    // 4 lançamentos + 1 reserva (só o cofrinho de emergência) + 2 investimentos.
+    assert_eq!(body["imported"], json!({ "created": 7, "updated": 0, "removed": 0 }));
+
+    let list = entries(&app, &token).await;
+    assert_eq!(by_kind(&list, "cashEntry").len(), 4);
+    let reserve = by_kind(&list, "reserveMovement");
+    assert_eq!(reserve.len(), 1);
+    assert_eq!(reserve[0]["data"]["amountCents"], 665_058);
+    assert_eq!(reserve[0]["data"]["note"], "Emergências (Banco Teste)");
+    let date = reserve[0]["data"]["date"].clone();
+    let investments = by_kind(&list, "investment");
+    assert_eq!(investments.len(), 2);
+    assert_eq!(investments[0]["data"]["modality"], "cdb");
+
+    // O saldo do cofrinho muda e um CDB é resgatado.
+    *fake.reserve.lock().unwrap() = Some(7000.0);
+    fake.investments.lock().unwrap().remove(1);
+    let (_, body) = call(&app, "POST", "/v1/bank/items/item-1/refresh", Some(&token), None).await;
+    assert_eq!(body["imported"], json!({ "created": 0, "updated": 1, "removed": 1 }));
+    let list = entries(&app, &token).await;
+    let reserve = by_kind(&list, "reserveMovement");
+    assert_eq!(reserve[0]["data"]["amountCents"], 700_000);
+    assert_eq!(reserve[0]["data"]["date"], date, "a data da reserva não muda");
+    assert_eq!(by_kind(&list, "investment").len(), 1);
 }

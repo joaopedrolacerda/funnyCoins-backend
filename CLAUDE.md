@@ -108,6 +108,12 @@ Atrás de um proxy, defina `CLIENT_IP_HEADER` (no Railway, `x-real-ip`). Sem iss
   - Sem categoria da Pluggy (o plano grátis manda quase tudo sem), a categoria sai do texto (`KEYWORDS` em `bank.rs`).
   - Pagamento de fatura também fica de fora pelo texto. Se uma regra nova passa a deixar de fora algo já importado,
     a reimportação apaga o lançamento (`removed`), a não ser que o usuário tenha mexido nele.
+  - Dinheiro guardado entra pelo saldo, não pela soma dos movimentos (o histórico de 12 meses não fecha com o saldo):
+    - cofrinho com "emergência" no nome (`bankData.reservedBalances` da conta corrente) vira um `reserveMovement`
+      com o saldo de hoje; "Dinheiro reservado/retirado" deixa de ser gasto/ganho;
+    - `GET /investments` vira `investment` (CDB → `cdb`, LCI/LCA → `lciLca` etc.) com o saldo de hoje.
+    - Atualizam a cada importação, mantendo a data da primeira. Resgatado ou sumido da Pluggy é apagado.
+    - As caixinhas do Nubank não vêm pelo MeuPluggy (lista vazia).
   - Título sem o "|" que alguns bancos usam ("Compra no débito|PADARIA" vira "PADARIA").
   - Conferido com o sandbox real (conector Pluggy Bank, id 2): 51 transações, 47 importadas, as 4 faturas ficaram de fora.
 - Plano grátis: conector MeuPluggy, só para as contas do próprio dono da conta Pluggy, sem uso comercial.

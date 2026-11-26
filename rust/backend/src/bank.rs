@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
-use crate::pluggy::{Account, Pluggy, PluggyError, Transaction};
+use crate::pluggy::{Account, Investment, Pluggy, PluggyError, Transaction};
 
 /// Namespace dos UUID v5 dos registros importados. Não mude: mudaria os ids e duplicaria tudo.
 const IMPORT_NAMESPACE: Uuid = Uuid::from_u128(0x6b1f_2c0e_9a4d_4e1b_8f3a_5c7d_0e2f_1a90);
@@ -75,9 +75,20 @@ fn is_internal_movement(category_id: &str, category: &str) -> bool {
     category.starts_with("same person transfer") || category == "credit card payment" || category == "investments"
 }
 
-/// Pagamento da fatura do cartão que chega sem categoria (visto no Nubank, Itaú e Mercado Pago reais).
+/// Fica de fora pelo texto: pagamento da fatura que chega sem categoria (visto no Nubank, Itaú e Mercado Pago
+/// reais) e dinheiro guardado ou tirado do cofrinho do próprio banco ("Dinheiro reservado Emergências"), que não é
+/// gasto nem ganho: o saldo do cofrinho entra como reserva (`reserve_snapshots`).
 fn is_card_bill_payment(text: &str) -> bool {
-    ["PAGAMENTO DE FATURA", "PAGAMENTO FATURA", "PAGTO FATURA", "PAG FATURA"].iter().any(|key| text.contains(key))
+    [
+        "PAGAMENTO DE FATURA",
+        "PAGAMENTO FATURA",
+        "PAGTO FATURA",
+        "PAG FATURA",
+        " DINHEIRO RESERVADO",
+        " DINHEIRO RETIRADO",
+    ]
+    .iter()
+    .any(|key| text.contains(key))
 }
 
 /// Fica de fora: movimento interno pela categoria ou pagamento de fatura pelo texto.
@@ -484,6 +495,96 @@ pub fn institution_name(accounts: &[Account]) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
+/// Registro que o importador grava: o `kind` do contrato, o id de origem e o `data`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Imported {
+    pub kind: &'static str,
+    pub external_id: String,
+    pub data: Value,
+    /// Saldo (reserva, investimento): some quando o dinheiro sai, e aí o registro é apagado.
+    pub snapshot: bool,
+}
+
+fn cents(amount: f64) -> i64 {
+    (amount * 100.0).round() as i64
+}
+
+/// Cofrinhos de emergência viram um `reserveMovement` com o saldo de hoje, atualizado a cada importação.
+/// O valor não sai da soma dos depósitos e resgates porque o histórico do Open Finance não fecha com o saldo.
+/// Só entram os cofrinhos com "emergência" no nome; os outros são de outros objetivos.
+pub fn reserve_snapshots(accounts: &[Account], bank: &str, now_ms: i64) -> Vec<Imported> {
+    accounts
+        .iter()
+        .filter_map(|account| account.bank_data.as_ref()?.reserved_balances.as_ref())
+        .flatten()
+        .filter(|reserve| normalize(reserve.name.as_deref().unwrap_or_default()).contains(" EMERG"))
+        .map(|reserve| {
+            let amount: f64 = reserve.available_amounts.iter().map(|available| available.amount).sum();
+            let name = reserve.name.as_deref().unwrap_or("Reserva").trim();
+            Imported {
+                kind: "reserveMovement",
+                external_id: format!("reserve:{}", reserve.identification),
+                data: json!({
+                    "amountCents": cents(amount),
+                    "date": now_ms,
+                    "note": format!("{name} ({bank})"),
+                    "source": "pluggy",
+                    "externalId": format!("reserve:{}", reserve.identification),
+                }),
+                snapshot: true,
+            }
+        })
+        .collect()
+}
+
+/// Modalidade do funnycoins a partir do tipo e subtipo da Pluggy.
+pub fn modality(investment: &Investment) -> &'static str {
+    let subtype = investment.subtype.as_deref().unwrap_or_default();
+    let name = normalize(investment.name.as_deref().unwrap_or_default());
+    match (investment.kind.as_deref().unwrap_or_default(), subtype) {
+        (_, "CDB") => "cdb",
+        (_, "LCI" | "LCA") => "lciLca",
+        (_, "TREASURY") if name.contains(" IPCA") => "tesouroIPCA",
+        (_, "TREASURY") => "tesouroSelic",
+        (_, "REAL_ESTATE_FUND") => "fii",
+        (_, "STOCK") => "stocks",
+        ("ETF", _) | (_, "ETF") => "etf",
+        (_, "PENSION" | "PGBL" | "VGBL") => "pension",
+        _ => "other",
+    }
+}
+
+/// Investimentos viram `investment` com o saldo de hoje. Resgatados ou zerados ficam de fora.
+pub fn investment_snapshots(investments: &[Investment], now_ms: i64) -> Vec<Imported> {
+    investments
+        .iter()
+        .filter(|investment| investment.status.as_deref() != Some("TOTAL_WITHDRAWAL"))
+        .filter(|investment| investment.balance.is_some_and(|balance| balance > 0.0))
+        .map(|investment| {
+            let mut name = investment.name.as_deref().unwrap_or("Investimento").trim().to_string();
+            if let Some(due) = investment.due_date.as_deref().and_then(parse_date_ms) {
+                let day = OffsetDateTime::from_unix_timestamp(due / 1000).map(|d| d.date());
+                if let Ok(day) = day {
+                    name = format!("{name} · vence {:02}/{}", u8::from(day.month()), day.year());
+                }
+            }
+            Imported {
+                kind: "investment",
+                external_id: format!("investment:{}", investment.id),
+                data: json!({
+                    "name": name,
+                    "modality": modality(investment),
+                    "amountCents": cents(investment.balance.unwrap_or_default()),
+                    "date": investment.date.as_deref().and_then(parse_date_ms).unwrap_or(now_ms),
+                    "source": "pluggy",
+                    "externalId": format!("investment:{}", investment.id),
+                }),
+                snapshot: true,
+            }
+        })
+        .collect()
+}
+
 pub fn record_id(user_id: Uuid, external_id: &str) -> Uuid {
     Uuid::new_v5(&IMPORT_NAMESPACE, format!("pluggy:{user_id}:{external_id}").as_bytes())
 }
@@ -528,19 +629,34 @@ pub async fn import_item(
     let item = pluggy.item(item_id).await.map_err(pluggy_error)?;
     let accounts: Vec<Account> = pluggy.accounts(item_id).await.map_err(pluggy_error)?;
     let since = date_from(OffsetDateTime::now_utc());
-    let mut entries = Vec::new();
+    let updated_at = now_ms();
+    let mut records: Vec<Imported> = Vec::new();
     let mut skipped = Vec::new();
     for account in &accounts {
         let transactions = pluggy.transactions(&account.id, &since).await.map_err(pluggy_error)?;
         let flow = Flow::for_account(&account.kind, &transactions);
         for transaction in &transactions {
             match convert(transaction, flow) {
-                Some(entry) => entries.push(entry),
+                Some(entry) => records.push(Imported {
+                    kind: "cashEntry",
+                    external_id: entry.external_id.clone(),
+                    data: serde_json::to_value(&entry).map_err(ApiError::internal)?,
+                    snapshot: false,
+                }),
                 None if is_skipped(transaction) => skipped.push(transaction.id.clone()),
                 None => {}
             }
         }
     }
+    let bank = institution_name(&accounts).unwrap_or_else(|| item.connector_name());
+    records.extend(reserve_snapshots(&accounts, &bank, updated_at));
+    // Sem o produto de investimentos (ou com erro nele), segue só com o resto.
+    match pluggy.investments(item_id).await {
+        Ok(investments) => records.extend(investment_snapshots(&investments, updated_at)),
+        Err(error) => tracing::warn!("investimentos do item {item_id} ficaram de fora: {error}"),
+    }
+    let snapshot_ids: Vec<String> =
+        records.iter().filter(|record| record.snapshot).map(|record| record.external_id.clone()).collect();
 
     let mut summary = ImportSummary::default();
     let mut tx = state.db.begin().await?;
@@ -548,26 +664,32 @@ pub async fn import_item(
         .bind(user_id)
         .fetch_one(&mut *tx)
         .await?;
-    let updated_at = now_ms();
 
-    for entry in entries {
-        let id = record_id(user_id, &entry.external_id);
-        let data = serde_json::to_value(&entry).map_err(ApiError::internal)?;
+    for mut record in records {
+        let id = record_id(user_id, &record.external_id);
         let previous: Option<DbJson<Value>> =
             sqlx::query_scalar("SELECT imported FROM bank_transactions WHERE user_id = $1 AND external_id = $2")
                 .bind(user_id)
-                .bind(&entry.external_id)
+                .bind(&record.external_id)
                 .fetch_optional(&mut *tx)
                 .await?;
+        // Saldo (reserva, investimento) leva a data da primeira importação, para não mudar só porque o dia passou.
+        if record.snapshot
+            && let Some(date) = previous.as_ref().and_then(|old| old.0.get("date").cloned())
+        {
+            record.data["date"] = date;
+        }
+        let data = record.data;
 
         let written = match &previous {
             Some(old) if old.0 == data => continue,
             None => sqlx::query(
                 "INSERT INTO records (user_id, id, kind, updated_at, deleted_at, data, seq)
-                 VALUES ($1, $2, 'cashEntry', $3, NULL, $4, $5) ON CONFLICT (user_id, id) DO NOTHING",
+                 VALUES ($1, $2, $3, $4, NULL, $5, $6) ON CONFLICT (user_id, id) DO NOTHING",
             )
             .bind(user_id)
             .bind(id)
+            .bind(record.kind)
             .bind(updated_at)
             .bind(DbJson(&data))
             .bind(seq + 1)
@@ -599,13 +721,26 @@ pub async fn import_item(
              ON CONFLICT (user_id, external_id) DO UPDATE SET imported = EXCLUDED.imported",
         )
         .bind(user_id)
-        .bind(&entry.external_id)
+        .bind(&record.external_id)
         .bind(item_id)
         .bind(id)
         .bind(DbJson(&data))
         .execute(&mut *tx)
         .await?;
     }
+
+    // Reserva ou investimento que sumiu da Pluggy (resgatado): também é apagado.
+    let gone: Vec<String> = sqlx::query_scalar(
+        "SELECT external_id FROM bank_transactions
+         WHERE user_id = $1 AND item_id = $2 AND (external_id LIKE 'reserve:%' OR external_id LIKE 'investment:%')
+           AND NOT (external_id = ANY($3))",
+    )
+    .bind(user_id)
+    .bind(item_id)
+    .bind(&snapshot_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    skipped.extend(gone);
 
     // Já importado e agora deixado de fora: apaga (marcando deletedAt) se o usuário não mexeu no lançamento.
     for external_id in skipped {
@@ -1022,6 +1157,55 @@ mod tests {
     }
 
     #[test]
+    fn cofrinho_de_emergencia_vira_reserva_com_o_saldo() {
+        // Como o Mercado Pago real manda em bankData.reservedBalances.
+        let account: Account = serde_json::from_value(json!({
+            "id": "c", "type": "BANK", "name": "Mercado Pago",
+            "bankData": { "reservedBalances": [
+                { "name": "Cofrinho da virada", "identification": "r1", "availableAmounts": [{ "amount": 0 }] },
+                { "name": "Emergências", "identification": "r2", "availableAmounts": [{ "amount": 6650.58 }] },
+            ]}
+        }))
+        .unwrap();
+        let card: Account = serde_json::from_value(json!({ "id": "k", "type": "CREDIT", "name": "x" })).unwrap();
+        let snapshots = reserve_snapshots(&[account, card], "Mercado Pago", 1000);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].kind, "reserveMovement");
+        assert_eq!(snapshots[0].external_id, "reserve:r2");
+        assert_eq!(snapshots[0].data["amountCents"], 665_058);
+        assert_eq!(snapshots[0].data["note"], "Emergências (Mercado Pago)");
+    }
+
+    #[test]
+    fn investimentos_viram_investment_com_o_saldo() {
+        let list: Vec<Investment> = serde_json::from_value(json!([
+            { "id": "i1", "name": "CDB - ITAU UNIBANCO S.A.", "type": "FIXED_INCOME", "subtype": "CDB",
+              "balance": 1520.84, "date": "2026-09-09T00:00:00.000Z", "dueDate": "2031-09-09T00:00:00.000Z", "status": "ACTIVE" },
+            { "id": "i2", "name": "Tesouro IPCA+ 2035", "type": "FIXED_INCOME", "subtype": "TREASURY", "balance": 10.0 },
+            { "id": "i3", "name": "Resgatado", "type": "FIXED_INCOME", "subtype": "CDB", "balance": 0.0 },
+            { "id": "i4", "name": "Fundo", "type": "MUTUAL_FUND", "balance": 5.0, "status": "TOTAL_WITHDRAWAL" },
+        ]))
+        .unwrap();
+        let snapshots = investment_snapshots(&list, 1000);
+        assert_eq!(snapshots.len(), 2);
+        let cdb = &snapshots[0].data;
+        assert_eq!(cdb["name"], "CDB - ITAU UNIBANCO S.A. · vence 09/2031");
+        assert_eq!((cdb["modality"].as_str(), cdb["amountCents"].as_i64()), (Some("cdb"), Some(152_084)));
+        assert_eq!(cdb["date"], parse_date_ms("2026-09-09").unwrap());
+        assert_eq!(snapshots[1].data["modality"], "tesouroIPCA");
+        assert_eq!(snapshots[1].data["date"], 1000);
+    }
+
+    #[test]
+    fn guardar_e_tirar_do_cofrinho_nao_e_gasto_nem_ganho() {
+        for text in ["Dinheiro reservado Emergências", "Dinheiro retirado Emergências"] {
+            let mut movement = transaction("DEBIT", -100.0, None, None);
+            movement.description = Some(text.into());
+            assert!(bank(&movement).is_none(), "{text}");
+        }
+    }
+
+    #[test]
     fn limpa_o_titulo() {
         assert_eq!(clean_title(Some("Compra no débito|PANIFICADORA STATION")), "PANIFICADORA STATION");
         assert_eq!(
@@ -1091,6 +1275,7 @@ mod tests {
             id: "a".into(),
             kind: kind.into(),
             name: name.map(String::from),
+            bank_data: None,
         };
         let name = |accounts: &[Account]| institution_name(accounts);
         assert_eq!(
