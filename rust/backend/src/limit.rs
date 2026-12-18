@@ -41,7 +41,8 @@ impl RateLimiter {
             *entry = (now, 0);
         }
         if entry.1 >= self.max {
-            return Err(ApiError::TooManyRequests);
+            let remaining = self.window.saturating_sub(now.duration_since(entry.0)).as_secs().max(1);
+            return Err(ApiError::TooManyRequests(remaining));
         }
         entry.1 += 1;
         Ok(())
@@ -105,7 +106,11 @@ mod tests {
         let start = Instant::now();
         assert!(limiter.check_at(ip(1), start).is_ok());
         assert!(limiter.check_at(ip(1), start).is_ok());
-        assert!(matches!(limiter.check_at(ip(1), start), Err(ApiError::TooManyRequests)));
+        assert!(matches!(limiter.check_at(ip(1), start), Err(ApiError::TooManyRequests(60))));
+        assert!(matches!(
+            limiter.check_at(ip(1), start + Duration::from_secs(15)),
+            Err(ApiError::TooManyRequests(45))
+        ));
         assert!(limiter.check_at(ip(1), start + Duration::from_secs(61)).is_ok());
     }
 
