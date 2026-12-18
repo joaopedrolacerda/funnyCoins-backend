@@ -99,6 +99,9 @@ async fn fake_accounts(
 ) -> Reply {
     authorized(&headers)?;
     let item = query.get("itemId").cloned().unwrap_or_default();
+    if item == "item-vazio" {
+        return Ok(axum::Json(json!({ "page": 1, "total": 0, "totalPages": 0, "results": [] })));
+    }
     let reserves = match *fake.reserve.lock().unwrap() {
         Some(amount) => json!([
             { "name": "Cofrinho da virada", "identification": "r-virada", "availableAmounts": [{ "amount": 50.0 }] },
@@ -623,9 +626,18 @@ async fn cofrinho_de_emergencia_e_investimentos_entram_pelo_saldo(db: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn lista_saldos_por_cartoes_e_contas(db: PgPool) {
     let (fake, url) = start_fake().await;
-    let app = app(state(db, Some(&url), None), &[], None);
+    let app = app(state(db.clone(), Some(&url), None), &[], None);
     let (token, user_id) = login(&app, "ana").await;
     connect(&app, &fake, &token, &user_id, "item-1").await;
+    sqlx::query(
+        "INSERT INTO bank_items (item_id, user_id, connector_name, institution, status)
+         VALUES ($1, $2::uuid, 'MeuPluggy', 'Banco Antigo', 'UPDATED')",
+    )
+    .bind("item-vazio")
+    .bind(&user_id)
+    .execute(&db)
+    .await
+    .unwrap();
 
     let (status, body) = call(&app, "GET", "/v1/bank/accounts", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
@@ -635,4 +647,8 @@ async fn lista_saldos_por_cartoes_e_contas(db: PgPool) {
     assert_eq!(accounts[0]["balanceCents"], 10_000);
     assert_eq!(accounts[1]["kind"], "CREDIT");
     assert_eq!(accounts[1]["balanceCents"], 5_000);
+    let unavailable = body["unavailable"].as_array().unwrap();
+    assert_eq!(unavailable.len(), 1);
+    assert_eq!(unavailable[0]["itemId"], "item-vazio");
+    assert_eq!(unavailable[0]["institution"], "Banco Antigo");
 }

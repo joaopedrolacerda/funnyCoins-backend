@@ -968,6 +968,10 @@ pub async fn list_accounts(State(state): State<AppState>, user: AuthUser) -> Res
             unavailable.push(UnavailableBank { item_id: item.item_id, institution });
             continue;
         };
+        if list.is_empty() {
+            unavailable.push(UnavailableBank { item_id: item.item_id, institution });
+            continue;
+        }
         for account in list {
             let credit_limit_cents = account.credit_data.as_ref().and_then(|c| c.credit_limit).map(cents);
             let available_credit_limit_cents =
