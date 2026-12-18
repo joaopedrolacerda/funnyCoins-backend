@@ -10,7 +10,7 @@
 //! As transações viram registros comuns da tabela `records`, então chegam ao app e ao site pelo `/v1/sync`.
 //! O id do registro sai de (usuário, id da transação), por isso importar de novo não duplica.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -997,6 +997,13 @@ pub async fn list_accounts(State(state): State<AppState>, user: AuthUser) -> Res
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BillCategoryTotal {
+    pub category: String,
+    pub amount_cents: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardBillEntry {
     /// "YYYY-MM"
     pub month: String,
@@ -1005,6 +1012,16 @@ pub struct CardBillEntry {
     pub amount_cents: i64,
     /// "paid" | "closed" | "open" | "projected"
     pub status: String,
+    pub categories: Vec<BillCategoryTotal>,
+}
+
+fn tx_expense_category(tx: &Transaction) -> &'static str {
+    let mut category = map_category("expense", tx.category.as_deref(), tx.category_id.as_deref());
+    if category == "otherExpense" {
+        let text = normalize(tx.description.as_deref().unwrap_or_default());
+        category = keyword_category("expense", &text).unwrap_or(category);
+    }
+    category
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1025,9 +1042,12 @@ fn next_month_key(ym: &str) -> Option<String> {
     if month == 12 { Some(format!("{:04}-01", year + 1)) } else { Some(format!("{year:04}-{:02}", month + 1)) }
 }
 
-/// Combina faturas fechadas (`GET /bills`) com cobranças pós-fechamento e parcelas futuras (`PENDING`).
+/// Combina faturas fechadas (`GET /bills`) com cobranças pós-fechamento, parcelas futuras (`PENDING`)
+/// e detalhamento por categoria.
 pub fn build_card_monthly_bills(bills: &[Bill], txs: &[Transaction]) -> Vec<CardBillEntry> {
     let mut by_month: BTreeMap<String, CardBillEntry> = BTreeMap::new();
+    let mut bill_id_to_month: HashMap<&str, String> = HashMap::new();
+    let mut closing_windows: Vec<(String, String)> = Vec::new();
     let mut latest: Option<(String, String, Option<String>)> = None; // (due_day, due_month, closing_day)
 
     for bill in bills {
@@ -1046,11 +1066,17 @@ pub fn build_card_monthly_bills(bills: &[Bill], txs: &[Transaction]) -> Vec<Card
         let paid_cents: i64 = bill.payments.iter().filter_map(|p| p.amount).map(cents).sum();
         let status = if amount_cents == 0 || paid_cents + 1 >= amount_cents { "paid" } else { "closed" };
 
+        bill_id_to_month.insert(bill.id.as_str(), month.clone());
+        if let Some(close_day) = &closing_day {
+            closing_windows.push((close_day.clone(), month.clone()));
+        }
+
         let entry = CardBillEntry {
             month: month.clone(),
             due_date: Some(due_day.clone()),
             amount_cents,
             status: status.to_string(),
+            categories: Vec::new(),
         };
         by_month.insert(month.clone(), entry);
 
@@ -1059,22 +1085,41 @@ pub fn build_card_monthly_bills(bills: &[Bill], txs: &[Transaction]) -> Vec<Card
         }
     }
 
+    closing_windows.sort_by(|a, b| a.0.cmp(&b.0));
+
     let last_due_month = latest.as_ref().map(|(_, m, _)| m.clone());
     let last_closing_day = latest.as_ref().and_then(|(_, _, c)| c.clone());
     let open_month = last_due_month.as_deref().and_then(next_month_key);
 
     let mut projected: BTreeMap<String, i64> = BTreeMap::new();
+    let mut categories_by_month: BTreeMap<String, BTreeMap<&'static str, i64>> = BTreeMap::new();
+
     for tx in txs {
         if is_skipped(tx) || tx.amount <= 0.0 || tx.date.len() < 10 {
             continue;
         }
         let tx_day = &tx.date[..10];
         let tx_month = &tx.date[..7];
-        let target = if let Some(last_m) = last_due_month.as_deref() {
+        let tx_cents = cents(tx.amount);
+
+        let from_bill_id = tx
+            .credit_card_metadata
+            .as_ref()
+            .and_then(|m| m.bill_id.as_deref())
+            .and_then(|id| bill_id_to_month.get(id))
+            .cloned();
+
+        let target = if let Some(month) = from_bill_id {
+            Some(month)
+        } else if let Some(last_m) = last_due_month.as_deref() {
             if tx_month > last_m {
                 Some(tx_month.to_string())
-            } else if let Some(close_day) = last_closing_day.as_deref() {
-                if tx_day > close_day { open_month.clone() } else { None }
+            } else if last_closing_day.as_deref().is_some_and(|close_day| tx_day > close_day) {
+                open_month.clone()
+            } else if let Some((_, win_month)) = closing_windows.iter().find(|(win_close, _)| tx_day <= win_close.as_str()) {
+                Some(win_month.clone())
+            } else if by_month.contains_key(tx_month) {
+                Some(tx_month.to_string())
             } else {
                 None
             }
@@ -1083,8 +1128,14 @@ pub fn build_card_monthly_bills(bills: &[Bill], txs: &[Transaction]) -> Vec<Card
         } else {
             None
         };
+
         if let Some(month) = target {
-            *projected.entry(month).or_default() += cents(tx.amount);
+            if !by_month.contains_key(&month) {
+                *projected.entry(month.clone()).or_default() += tx_cents;
+            }
+            if tx_cents > 0 {
+                *categories_by_month.entry(month).or_default().entry(tx_expense_category(tx)).or_default() += tx_cents;
+            }
         }
     }
 
@@ -1093,7 +1144,21 @@ pub fn build_card_monthly_bills(bills: &[Bill], txs: &[Transaction]) -> Vec<Card
             continue;
         }
         let status = if open_month.as_deref() == Some(month.as_str()) { "open" } else { "projected" };
-        by_month.insert(month.clone(), CardBillEntry { month, due_date: None, amount_cents, status: status.into() });
+        by_month.insert(
+            month.clone(),
+            CardBillEntry { month, due_date: None, amount_cents, status: status.into(), categories: Vec::new() },
+        );
+    }
+
+    for (month, entry) in &mut by_month {
+        if let Some(cats) = categories_by_month.remove(month) {
+            let mut list: Vec<BillCategoryTotal> = cats
+                .into_iter()
+                .map(|(category, amount_cents)| BillCategoryTotal { category: category.into(), amount_cents })
+                .collect();
+            list.sort_by(|a, b| b.amount_cents.cmp(&a.amount_cents).then_with(|| a.category.cmp(&b.category)));
+            entry.categories = list;
+        }
     }
 
     by_month.into_values().collect()
@@ -1107,17 +1172,14 @@ pub async fn list_bills(State(state): State<AppState>, user: AuthUser) -> Result
             .bind(user.id)
             .fetch_all(&state.db)
             .await?;
-    let date_from = (OffsetDateTime::now_utc() - time::Duration::days(45))
-        .date()
-        .format(&time::format_description::well_known::Iso8601::DATE)
-        .unwrap_or_else(|_| "2026-01-01".into());
+    let from = date_from(OffsetDateTime::now_utc());
     let mut cards = Vec::new();
     for item in items {
         let Ok(list) = pluggy.accounts(&item.item_id).await else { continue };
         let institution = item.institution.unwrap_or(item.connector_name);
         for account in list.into_iter().filter(|a| a.kind == "CREDIT") {
             let bills = pluggy.bills(&account.id).await.unwrap_or_default();
-            let txs = pluggy.transactions(&account.id, &date_from).await.unwrap_or_default();
+            let txs = pluggy.transactions(&account.id, &from).await.unwrap_or_default();
             cards.push(CardBillsView {
                 account_id: account.id,
                 item_id: item.item_id.clone(),
@@ -1269,6 +1331,7 @@ mod tests {
             status: Some("POSTED".into()),
             category: category.map(String::from),
             category_id: category_id.map(String::from),
+            credit_card_metadata: None,
         }
     }
 
@@ -1627,12 +1690,13 @@ mod tests {
             Transaction {
                 id: "t1".into(),
                 date: "2026-12-02T12:00:00.000Z".into(),
-                description: Some("MERCADO".into()),
+                description: Some("SUPERMERCADO".into()),
                 amount: 100.0,
                 kind: "DEBIT".into(),
                 status: Some("POSTED".into()),
                 category: None,
                 category_id: None,
+                credit_card_metadata: None,
             },
             // Pós-fechamento: cai na fatura aberta de janeiro/2027.
             Transaction {
@@ -1644,6 +1708,7 @@ mod tests {
                 status: Some("POSTED".into()),
                 category: None,
                 category_id: None,
+                credit_card_metadata: None,
             },
             // Pagamento negativo: ignorado.
             Transaction {
@@ -1655,6 +1720,7 @@ mod tests {
                 status: Some("POSTED".into()),
                 category: None,
                 category_id: None,
+                credit_card_metadata: None,
             },
             // Parcela futura em fevereiro/2027.
             Transaction {
@@ -1666,17 +1732,31 @@ mod tests {
                 status: Some("PENDING".into()),
                 category: None,
                 category_id: None,
+                credit_card_metadata: None,
             },
         ];
 
         let out = build_card_monthly_bills(&bills, &txs);
         assert_eq!(out.len(), 4);
         assert_eq!((out[0].month.as_str(), out[0].amount_cents, out[0].status.as_str()), ("2026-11", 100_000, "paid"));
+        assert!(out[0].categories.is_empty());
         assert_eq!((out[1].month.as_str(), out[1].amount_cents, out[1].status.as_str()), ("2026-12", 50_000, "closed"));
+        assert_eq!(
+            out[1].categories,
+            vec![BillCategoryTotal { category: "food".into(), amount_cents: 10_000 }]
+        );
         assert_eq!((out[2].month.as_str(), out[2].amount_cents, out[2].status.as_str()), ("2027-01", 8_050, "open"));
+        assert_eq!(
+            out[2].categories,
+            vec![BillCategoryTotal { category: "health".into(), amount_cents: 8_050 }]
+        );
         assert_eq!(
             (out[3].month.as_str(), out[3].amount_cents, out[3].status.as_str()),
             ("2027-02", 25_000, "projected")
+        );
+        assert_eq!(
+            out[3].categories,
+            vec![BillCategoryTotal { category: "otherExpense".into(), amount_cents: 25_000 }]
         );
     }
 }

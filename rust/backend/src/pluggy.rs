@@ -185,6 +185,13 @@ pub struct BillPayment {
     pub amount: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditCardMetadata {
+    #[serde(default)]
+    pub bill_id: Option<String>,
+}
+
 /// Transação como a Pluggy devolve. Só os campos que usamos.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,6 +214,8 @@ pub struct Transaction {
     /// Código de 8 dígitos, como "01010000".
     #[serde(default)]
     pub category_id: Option<String>,
+    #[serde(default)]
+    pub credit_card_metadata: Option<CreditCardMetadata>,
 }
 
 #[derive(Deserialize)]
