@@ -931,6 +931,56 @@ pub async fn list_items(State(state): State<AppState>, user: AuthUser) -> Result
     Ok(Json(json!({ "items": items })))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankAccountView {
+    pub id: String,
+    pub item_id: String,
+    pub institution: String,
+    pub name: String,
+    pub kind: String,
+    pub number: Option<String>,
+    pub balance_cents: i64,
+    pub credit_limit_cents: Option<i64>,
+    pub available_credit_limit_cents: Option<i64>,
+}
+
+/// Lista contas e cartões dos bancos conectados com saldo/fatura e limite.
+pub async fn list_accounts(State(state): State<AppState>, user: AuthUser) -> Result<Json<Value>, ApiError> {
+    let pluggy = pluggy_of(&state)?;
+    let items: Vec<BankItem> =
+        sqlx::query_as(concat!("SELECT ", item_columns!(), " FROM bank_items WHERE user_id = $1 ORDER BY created_at"))
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?;
+    let mut accounts = Vec::new();
+    for item in items {
+        let Ok(list) = pluggy.accounts(&item.item_id).await else {
+            continue;
+        };
+        let institution = item.institution.unwrap_or(item.connector_name);
+        for account in list {
+            let credit_limit_cents = account.credit_data.as_ref().and_then(|c| c.credit_limit).map(cents);
+            let available_credit_limit_cents =
+                account.credit_data.as_ref().and_then(|c| c.available_credit_limit).map(cents);
+            accounts.push(BankAccountView {
+                id: account.id,
+                item_id: item.item_id.clone(),
+                institution: institution.clone(),
+                name: account.name.unwrap_or_else(|| {
+                    if account.kind == "CREDIT" { "Cartão".into() } else { "Conta".into() }
+                }),
+                kind: account.kind,
+                number: account.number,
+                balance_cents: account.balance.map(cents).unwrap_or(0),
+                credit_limit_cents,
+                available_credit_limit_cents,
+            });
+        }
+    }
+    Ok(Json(json!({ "accounts": accounts })))
+}
+
 pub async fn refresh_item(
     State(state): State<AppState>,
     user: AuthUser,
@@ -1346,6 +1396,9 @@ mod tests {
             id: "a".into(),
             kind: kind.into(),
             name: name.map(String::from),
+            number: None,
+            balance: None,
+            credit_data: None,
             bank_data: None,
         };
         let name = |accounts: &[Account]| institution_name(accounts);

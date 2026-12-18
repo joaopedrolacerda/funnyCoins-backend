@@ -619,3 +619,20 @@ async fn cofrinho_de_emergencia_e_investimentos_entram_pelo_saldo(db: PgPool) {
     assert_eq!(emergencia["data"]["date"], date, "a data da reserva não muda");
     assert_eq!(by_kind(&list, "investment").len(), 1);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn lista_saldos_por_cartoes_e_contas(db: PgPool) {
+    let (fake, url) = start_fake().await;
+    let app = app(state(db, Some(&url), None), &[], None);
+    let (token, user_id) = login(&app, "ana").await;
+    connect(&app, &fake, &token, &user_id, "item-1").await;
+
+    let (status, body) = call(&app, "GET", "/v1/bank/accounts", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0]["kind"], "BANK");
+    assert_eq!(accounts[0]["balanceCents"], 10_000);
+    assert_eq!(accounts[1]["kind"], "CREDIT");
+    assert_eq!(accounts[1]["balanceCents"], 5_000);
+}

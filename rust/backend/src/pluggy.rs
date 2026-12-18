@@ -86,9 +86,24 @@ pub struct Account {
     pub kind: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub number: Option<String>,
+    #[serde(default)]
+    pub balance: Option<f64>,
+    #[serde(default)]
+    pub credit_data: Option<CreditData>,
     /// Só em conta corrente. Traz os cofrinhos/reservas (`reservedBalances`), como o "Emergências" do Mercado Pago.
     #[serde(default)]
     pub bank_data: Option<BankData>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditData {
+    #[serde(default)]
+    pub credit_limit: Option<f64>,
+    #[serde(default)]
+    pub available_credit_limit: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
