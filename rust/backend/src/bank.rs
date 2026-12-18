@@ -945,6 +945,13 @@ pub struct BankAccountView {
     pub available_credit_limit_cents: Option<i64>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnavailableBank {
+    pub item_id: String,
+    pub institution: String,
+}
+
 /// Lista contas e cartões dos bancos conectados com saldo/fatura e limite.
 pub async fn list_accounts(State(state): State<AppState>, user: AuthUser) -> Result<Json<Value>, ApiError> {
     let pluggy = pluggy_of(&state)?;
@@ -954,11 +961,13 @@ pub async fn list_accounts(State(state): State<AppState>, user: AuthUser) -> Res
             .fetch_all(&state.db)
             .await?;
     let mut accounts = Vec::new();
+    let mut unavailable = Vec::new();
     for item in items {
+        let institution = item.institution.unwrap_or(item.connector_name);
         let Ok(list) = pluggy.accounts(&item.item_id).await else {
+            unavailable.push(UnavailableBank { item_id: item.item_id, institution });
             continue;
         };
-        let institution = item.institution.unwrap_or(item.connector_name);
         for account in list {
             let credit_limit_cents = account.credit_data.as_ref().and_then(|c| c.credit_limit).map(cents);
             let available_credit_limit_cents =
@@ -978,7 +987,7 @@ pub async fn list_accounts(State(state): State<AppState>, user: AuthUser) -> Res
             });
         }
     }
-    Ok(Json(json!({ "accounts": accounts })))
+    Ok(Json(json!({ "accounts": accounts, "unavailable": unavailable })))
 }
 
 pub async fn refresh_item(
