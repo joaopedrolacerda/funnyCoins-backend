@@ -147,6 +147,33 @@ async fn fake_transactions(
     Ok(axum::Json(json!({ "results": all[start..end], "next": next })))
 }
 
+async fn fake_bills(headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Reply {
+    authorized(&headers)?;
+    let account = query.get("accountId").cloned().unwrap_or_default();
+    if !account.ends_with("-cartao") {
+        return Ok(axum::Json(json!({ "page": 1, "total": 0, "totalPages": 0, "results": [] })));
+    }
+    Ok(axum::Json(json!({
+        "page": 1, "total": 2, "totalPages": 1,
+        "results": [
+            {
+                "id": "bill-1",
+                "dueDate": "2026-11-12T00:00:00.000Z",
+                "billClosingDate": "2026-11-05T00:00:00.000Z",
+                "totalAmount": 1200.5,
+                "payments": [{ "amount": 1200.5 }]
+            },
+            {
+                "id": "bill-2",
+                "dueDate": "2026-12-12T00:00:00.000Z",
+                "billClosingDate": "2026-12-04T00:00:00.000Z",
+                "totalAmount": 850.0,
+                "payments": []
+            }
+        ]
+    })))
+}
+
 async fn start_fake() -> (Shared, String) {
     let fake: Shared = Arc::new(Fake::default());
     let router = Router::new()
@@ -154,6 +181,7 @@ async fn start_fake() -> (Shared, String) {
         .route("/connect_token", post(fake_connect_token))
         .route("/items/{id}", get(fake_item).delete(fake_delete_item))
         .route("/accounts", get(fake_accounts))
+        .route("/bills", get(fake_bills))
         .route("/investments", get(fake_investments))
         .route("/v2/transactions", get(fake_transactions))
         .with_state(fake.clone());
@@ -651,4 +679,25 @@ async fn lista_saldos_por_cartoes_e_contas(db: PgPool) {
     assert_eq!(unavailable.len(), 1);
     assert_eq!(unavailable[0]["itemId"], "item-vazio");
     assert_eq!(unavailable[0]["institution"], "Banco Antigo");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn lista_faturas_mensais_dos_cartoes(db: PgPool) {
+    let (fake, url) = start_fake().await;
+    let app = app(state(db, Some(&url), None), &[], None);
+    let (token, user_id) = login(&app, "ana").await;
+    connect(&app, &fake, &token, &user_id, "item-1").await;
+
+    let (status, body) = call(&app, "GET", "/v1/bank/bills", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let cards = body["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    let bills = cards[0]["bills"].as_array().unwrap();
+    assert_eq!(bills.len(), 2);
+    assert_eq!(bills[0]["month"], "2026-11");
+    assert_eq!(bills[0]["amountCents"], 120_050);
+    assert_eq!(bills[0]["status"], "paid");
+    assert_eq!(bills[1]["month"], "2026-12");
+    assert_eq!(bills[1]["amountCents"], 85_000);
+    assert_eq!(bills[1]["status"], "closed");
 }

@@ -164,6 +164,27 @@ pub struct Investment {
     pub status: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bill {
+    pub id: String,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub bill_closing_date: Option<String>,
+    #[serde(default)]
+    pub total_amount: Option<f64>,
+    #[serde(default)]
+    pub payments: Vec<BillPayment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BillPayment {
+    #[serde(default)]
+    pub amount: Option<f64>,
+}
+
 /// Transação como a Pluggy devolve. Só os campos que usamos.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -288,6 +309,11 @@ impl Pluggy {
     pub async fn accounts(&self, item_id: &str) -> Result<Vec<Account>, PluggyError> {
         let request = self.http.get(self.url("/accounts")).query(&[("itemId", item_id), ("pageSize", "500")]);
         Ok(self.send(request, "/accounts").await?.json::<Page<Account>>().await?.results)
+    }
+
+    pub async fn bills(&self, account_id: &str) -> Result<Vec<Bill>, PluggyError> {
+        let request = self.http.get(self.url("/bills")).query(&[("accountId", account_id), ("pageSize", "500")]);
+        Ok(self.send(request, "/bills").await?.json::<Page<Bill>>().await?.results)
     }
 
     pub async fn investments(&self, item_id: &str) -> Result<Vec<Investment>, PluggyError> {

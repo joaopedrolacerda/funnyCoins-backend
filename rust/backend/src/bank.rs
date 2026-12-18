@@ -10,6 +10,7 @@
 //! As transações viram registros comuns da tabela `records`, então chegam ao app e ao site pelo `/v1/sync`.
 //! O id do registro sai de (usuário, id da transação), por isso importar de novo não duplica.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
-use crate::pluggy::{Account, Investment, Pluggy, PluggyError, Transaction};
+use crate::pluggy::{Account, Bill, Investment, Pluggy, PluggyError, Transaction};
 
 /// Namespace dos UUID v5 dos registros importados. Não mude: mudaria os ids e duplicaria tudo.
 const IMPORT_NAMESPACE: Uuid = Uuid::from_u128(0x6b1f_2c0e_9a4d_4e1b_8f3a_5c7d_0e2f_1a90);
@@ -994,6 +995,142 @@ pub async fn list_accounts(State(state): State<AppState>, user: AuthUser) -> Res
     Ok(Json(json!({ "accounts": accounts, "unavailable": unavailable })))
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardBillEntry {
+    /// "YYYY-MM"
+    pub month: String,
+    /// "YYYY-MM-DD" (para faturas fechadas/pagas)
+    pub due_date: Option<String>,
+    pub amount_cents: i64,
+    /// "paid" | "closed" | "open" | "projected"
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardBillsView {
+    pub account_id: String,
+    pub item_id: String,
+    pub institution: String,
+    pub name: String,
+    pub number: Option<String>,
+    pub bills: Vec<CardBillEntry>,
+}
+
+fn next_month_key(ym: &str) -> Option<String> {
+    let mut parts = ym.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    if month == 12 { Some(format!("{:04}-01", year + 1)) } else { Some(format!("{year:04}-{:02}", month + 1)) }
+}
+
+/// Combina faturas fechadas (`GET /bills`) com cobranças pós-fechamento e parcelas futuras (`PENDING`).
+pub fn build_card_monthly_bills(bills: &[Bill], txs: &[Transaction]) -> Vec<CardBillEntry> {
+    let mut by_month: BTreeMap<String, CardBillEntry> = BTreeMap::new();
+    let mut latest: Option<(String, String, Option<String>)> = None; // (due_day, due_month, closing_day)
+
+    for bill in bills {
+        let Some(due_raw) = bill.due_date.as_deref() else { continue };
+        if due_raw.len() < 7 {
+            continue;
+        }
+        let month = due_raw[..7].to_string();
+        let due_day = if due_raw.len() >= 10 { due_raw[..10].to_string() } else { format!("{month}-01") };
+        let closing_day = bill
+            .bill_closing_date
+            .as_deref()
+            .filter(|d| d.len() >= 10)
+            .map(|d| d[..10].to_string());
+        let amount_cents = cents(bill.total_amount.unwrap_or(0.0).max(0.0));
+        let paid_cents: i64 = bill.payments.iter().filter_map(|p| p.amount).map(cents).sum();
+        let status = if amount_cents == 0 || paid_cents + 1 >= amount_cents { "paid" } else { "closed" };
+
+        let entry = CardBillEntry {
+            month: month.clone(),
+            due_date: Some(due_day.clone()),
+            amount_cents,
+            status: status.to_string(),
+        };
+        by_month.insert(month.clone(), entry);
+
+        if latest.as_ref().is_none_or(|(prev_due, _, _)| due_day > *prev_due) {
+            latest = Some((due_day, month, closing_day));
+        }
+    }
+
+    let last_due_month = latest.as_ref().map(|(_, m, _)| m.clone());
+    let last_closing_day = latest.as_ref().and_then(|(_, _, c)| c.clone());
+    let open_month = last_due_month.as_deref().and_then(next_month_key);
+
+    let mut projected: BTreeMap<String, i64> = BTreeMap::new();
+    for tx in txs {
+        if is_skipped(tx) || tx.amount <= 0.0 || tx.date.len() < 10 {
+            continue;
+        }
+        let tx_day = &tx.date[..10];
+        let tx_month = &tx.date[..7];
+        let target = if let Some(last_m) = last_due_month.as_deref() {
+            if tx_month > last_m {
+                Some(tx_month.to_string())
+            } else if let Some(close_day) = last_closing_day.as_deref() {
+                if tx_day > close_day { open_month.clone() } else { None }
+            } else {
+                None
+            }
+        } else if tx.status.as_deref() == Some("PENDING") {
+            Some(tx_month.to_string())
+        } else {
+            None
+        };
+        if let Some(month) = target {
+            *projected.entry(month).or_default() += cents(tx.amount);
+        }
+    }
+
+    for (month, amount_cents) in projected {
+        if by_month.contains_key(&month) || amount_cents <= 0 {
+            continue;
+        }
+        let status = if open_month.as_deref() == Some(month.as_str()) { "open" } else { "projected" };
+        by_month.insert(month.clone(), CardBillEntry { month, due_date: None, amount_cents, status: status.into() });
+    }
+
+    by_month.into_values().collect()
+}
+
+/// Lista faturas fechadas e projeções mensais de todos os cartões de crédito conectados.
+pub async fn list_bills(State(state): State<AppState>, user: AuthUser) -> Result<Json<Value>, ApiError> {
+    let pluggy = pluggy_of(&state)?;
+    let items: Vec<BankItem> =
+        sqlx::query_as(concat!("SELECT ", item_columns!(), " FROM bank_items WHERE user_id = $1 ORDER BY created_at"))
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await?;
+    let date_from = (OffsetDateTime::now_utc() - time::Duration::days(45))
+        .date()
+        .format(&time::format_description::well_known::Iso8601::DATE)
+        .unwrap_or_else(|_| "2026-01-01".into());
+    let mut cards = Vec::new();
+    for item in items {
+        let Ok(list) = pluggy.accounts(&item.item_id).await else { continue };
+        let institution = item.institution.unwrap_or(item.connector_name);
+        for account in list.into_iter().filter(|a| a.kind == "CREDIT") {
+            let bills = pluggy.bills(&account.id).await.unwrap_or_default();
+            let txs = pluggy.transactions(&account.id, &date_from).await.unwrap_or_default();
+            cards.push(CardBillsView {
+                account_id: account.id,
+                item_id: item.item_id.clone(),
+                institution: institution.clone(),
+                name: account.name.unwrap_or_else(|| "Cartão".into()),
+                number: account.number,
+                bills: build_card_monthly_bills(&bills, &txs),
+            });
+        }
+    }
+    Ok(Json(json!({ "cards": cards })))
+}
+
 pub async fn refresh_item(
     State(state): State<AppState>,
     user: AuthUser,
@@ -1465,5 +1602,81 @@ mod tests {
         assert!(!verify_signature("whsec_abc", Some(&header), body, 1000 + 301));
         assert!(!verify_signature("whsec_abc", None, body, 1000));
         assert!(!verify_signature("whsec_abc", Some("t=1000,v1=zz"), body, 1000));
+    }
+
+    #[test]
+    fn monta_faturas_mensais_com_projecao_de_parcelas() {
+        let bills = vec![
+            Bill {
+                id: "b1".into(),
+                due_date: Some("2026-11-12T00:00:00.000Z".into()),
+                bill_closing_date: Some("2026-11-05T00:00:00.000Z".into()),
+                total_amount: Some(1000.0),
+                payments: vec![crate::pluggy::BillPayment { amount: Some(1000.0) }],
+            },
+            Bill {
+                id: "b2".into(),
+                due_date: Some("2026-12-12T00:00:00.000Z".into()),
+                bill_closing_date: Some("2026-12-04T00:00:00.000Z".into()),
+                total_amount: Some(500.0),
+                payments: vec![],
+            },
+        ];
+        let txs = vec![
+            // Antes do fechamento: já está na fatura de dezembro.
+            Transaction {
+                id: "t1".into(),
+                date: "2026-12-02T12:00:00.000Z".into(),
+                description: Some("MERCADO".into()),
+                amount: 100.0,
+                kind: "DEBIT".into(),
+                status: Some("POSTED".into()),
+                category: None,
+                category_id: None,
+            },
+            // Pós-fechamento: cai na fatura aberta de janeiro/2027.
+            Transaction {
+                id: "t2".into(),
+                date: "2026-12-10T12:00:00.000Z".into(),
+                description: Some("FARMACIA".into()),
+                amount: 80.5,
+                kind: "DEBIT".into(),
+                status: Some("POSTED".into()),
+                category: None,
+                category_id: None,
+            },
+            // Pagamento negativo: ignorado.
+            Transaction {
+                id: "t3".into(),
+                date: "2026-12-11T12:00:00.000Z".into(),
+                description: Some("PAGAMENTO DE FATURA".into()),
+                amount: -500.0,
+                kind: "CREDIT".into(),
+                status: Some("POSTED".into()),
+                category: None,
+                category_id: None,
+            },
+            // Parcela futura em fevereiro/2027.
+            Transaction {
+                id: "t4".into(),
+                date: "2027-02-02T12:00:00.000Z".into(),
+                description: Some("PARCELA 2/3".into()),
+                amount: 250.0,
+                kind: "DEBIT".into(),
+                status: Some("PENDING".into()),
+                category: None,
+                category_id: None,
+            },
+        ];
+
+        let out = build_card_monthly_bills(&bills, &txs);
+        assert_eq!(out.len(), 4);
+        assert_eq!((out[0].month.as_str(), out[0].amount_cents, out[0].status.as_str()), ("2026-11", 100_000, "paid"));
+        assert_eq!((out[1].month.as_str(), out[1].amount_cents, out[1].status.as_str()), ("2026-12", 50_000, "closed"));
+        assert_eq!((out[2].month.as_str(), out[2].amount_cents, out[2].status.as_str()), ("2027-01", 8_050, "open"));
+        assert_eq!(
+            (out[3].month.as_str(), out[3].amount_cents, out[3].status.as_str()),
+            ("2027-02", 25_000, "projected")
+        );
     }
 }
